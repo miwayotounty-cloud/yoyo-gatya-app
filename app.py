@@ -22,21 +22,21 @@ ADMIN_PASS = os.environ.get("ADMIN_PASS", "miwa-admin")
 PICKUP_SLIDES = [
     {
         "id": 1,
-        "tab_label": "ピックアップ1",
+        "tab_label": "PU 1",
         "period": "12/13 〜 12/20",
         "image_url": "/static/pickup1.png",
         "caption": "ピックアップガチャ 第1弾",
     },
     {
         "id": 2,
-        "tab_label": "ピックアップ2",
+        "tab_label": "PU 2",
         "period": "12/21 〜 12/28",
         "image_url": "/static/pickup2.png",
         "caption": "ピックアップガチャ 第2弾",
     },
     {
         "id": 3,
-        "tab_label": "スペシャル",
+        "tab_label": "SP",
         "period": "期間限定開催中",
         "image_url": "/static/pickup3.png",
         "caption": "スペシャルピックアップ",
@@ -276,6 +276,7 @@ BASE_STYLE = """
   body {
     margin: 0;
     min-height: 100vh;
+    font-size: 16px;
     font-family: "Hiragino Kaku Gothic ProN", "Yu Gothic", "Meiryo", sans-serif;
     background: var(--bg-main);
     color: var(--text-light);
@@ -302,10 +303,11 @@ BASE_STYLE = """
   .app-shell {
     position: relative;
     z-index: 1;
-    max-width: 520px;
+    width: 100%;
+    max-width: 600px;
     margin: 0 auto;
     min-height: 100vh;
-    padding: 12px 12px 92px;
+    padding: 14px 14px 108px;
   }
 
   .top-bar {
@@ -313,21 +315,22 @@ BASE_STYLE = """
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    margin-bottom: 10px;
+    margin-bottom: 14px;
   }
 
   .hamburger-btn {
-    width: 44px;
-    height: 40px;
+    width: 50px;
+    height: 48px;
     background: transparent;
     border: none;
     color: var(--text-light);
-    font-size: 26px;
+    font-size: 30px;
     line-height: 1;
     cursor: pointer;
     display: flex;
     align-items: center;
     justify-content: center;
+    flex-shrink: 0;
   }
 
   .status-pills {
@@ -341,17 +344,17 @@ BASE_STYLE = """
     background: var(--surface-card);
     color: var(--text-dark);
     border-radius: 999px;
-    padding: 6px 14px;
-    font-size: 12px;
-    font-weight: 700;
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.16);
+    padding: 9px 15px;
+    font-size: 13px;
+    font-weight: 800;
+    box-shadow: 0 2px 7px rgba(0, 0, 0, 0.18);
   }
 
   .drawer-backdrop {
     display: none;
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.52);
+    background: rgba(0, 0, 0, 0.55);
     z-index: 40;
   }
 
@@ -362,17 +365,17 @@ BASE_STYLE = """
   .drawer-panel {
     position: fixed;
     top: 0;
-    left: -300px;
-    width: 280px;
-    max-width: 85vw;
+    left: -320px;
+    width: 300px;
+    max-width: 86vw;
     height: 100vh;
     background: var(--surface-card);
     color: var(--text-dark);
     z-index: 50;
-    padding: 18px 16px;
+    padding: 20px 18px;
     overflow-y: auto;
     transition: left 0.25s ease;
-    box-shadow: 4px 0 18px rgba(0, 0, 0, 0.28);
+    box-shadow: 4px 0 18px rgba(0, 0, 0, 0.3);
   }
 
   .drawer-panel.open {
@@ -380,37 +383,37 @@ BASE_STYLE = """
   }
 
   .drawer-title {
-    font-size: 15px;
+    font-size: 17px;
     font-weight: 800;
-    margin: 0 0 12px;
+    margin: 0 0 14px;
     display: flex;
     align-items: center;
     justify-content: space-between;
   }
 
   .drawer-section-label {
-    font-size: 12px;
-    font-weight: 700;
-    opacity: 0.75;
-    margin: 14px 0 8px;
+    font-size: 13px;
+    font-weight: 800;
+    opacity: 0.8;
+    margin: 16px 0 10px;
   }
 
   .theme-grid {
     display: grid;
     grid-template-columns: 1fr;
-    gap: 8px;
+    gap: 10px;
   }
 
   .theme-btn {
     width: 100%;
     text-align: left;
-    padding: 10px 12px;
-    border-radius: 10px;
+    padding: 13px 14px;
+    border-radius: 12px;
     border: 2px solid transparent;
     background: var(--surface-sub);
     color: var(--text-dark);
-    font-size: 13px;
-    font-weight: 700;
+    font-size: 15px;
+    font-weight: 800;
     cursor: pointer;
     display: flex;
     align-items: center;
@@ -419,12 +422,12 @@ BASE_STYLE = """
 
   .theme-btn.active {
     border-color: #2563eb;
-    box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.22);
+    box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.24);
   }
 
   .theme-swatch {
-    width: 38px;
-    height: 16px;
+    width: 44px;
+    height: 20px;
     border-radius: 999px;
     border: 1px solid rgba(0, 0, 0, 0.2);
     flex-shrink: 0;
@@ -432,29 +435,29 @@ BASE_STYLE = """
 
   .ranking-heading {
     text-align: center;
-    font-size: 18px;
+    font-size: 21px;
     font-weight: 800;
-    margin: 4px 0 12px;
-    letter-spacing: 0.04em;
-    text-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
+    margin: 6px 0 14px;
+    letter-spacing: 0.03em;
+    text-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
   }
 
   .ranking-row {
     display: flex;
     align-items: center;
     gap: 10px;
-    margin-bottom: 8px;
+    margin-bottom: 10px;
   }
 
   .rank-star {
-    width: 58px;
-    height: 44px;
+    width: 66px;
+    height: 52px;
     background: var(--surface-card);
     color: var(--text-dark);
     display: flex;
     align-items: center;
     justify-content: center;
-    font-size: 12px;
+    font-size: 14px;
     font-weight: 800;
     flex-shrink: 0;
     clip-path: polygon(50% 0%, 62% 38%, 100% 50%, 62% 62%, 50% 100%, 38% 62%, 0% 50%, 38% 38%);
@@ -462,32 +465,40 @@ BASE_STYLE = """
 
   .rank-bar {
     flex: 1;
+    min-width: 0;
     background: var(--surface-card);
     color: var(--text-dark);
     border-radius: 999px;
-    padding: 9px 16px;
-    font-size: 13px;
-    font-weight: 700;
+    padding: 12px 18px;
+    font-size: 15px;
+    font-weight: 800;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.14);
+    gap: 8px;
+    box-shadow: 0 2px 7px rgba(0, 0, 0, 0.16);
+  }
+
+  .rank-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .main-stage {
     display: flex;
     gap: 8px;
     align-items: flex-start;
-    margin-top: 12px;
+    margin-top: 16px;
   }
 
   .left-tabs {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    width: 82px;
+    gap: 10px;
+    width: 72px;
     flex-shrink: 0;
-    margin-top: 18px;
+    margin-top: 22px;
   }
 
   .pickup-tab-btn {
@@ -495,45 +506,43 @@ BASE_STYLE = """
     color: var(--text-dark);
     border: 2px solid transparent;
     border-radius: 999px;
-    padding: 9px 6px;
-    font-size: 11px;
+    padding: 12px 6px;
+    font-size: 13px;
     font-weight: 800;
     cursor: pointer;
     text-align: center;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    box-shadow: 0 2px 5px rgba(0, 0, 0, 0.16);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18);
     transition: transform 0.15s ease, border-color 0.15s ease;
   }
 
   .pickup-tab-btn.active {
-    border-color: #3b82f6;
+    border-color: #2563eb;
     transform: translateX(3px);
   }
 
   .slider-box {
     position: relative;
     flex: 1;
+    min-width: 0;
     background: var(--surface-card);
     color: var(--text-dark);
-    border-radius: 10px;
+    border-radius: 14px;
     overflow: hidden;
-    min-height: 290px;
-    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.2);
+    min-height: 340px;
+    box-shadow: 0 5px 16px rgba(0, 0, 0, 0.24);
   }
 
   .pickup-badge {
     position: absolute;
     top: 0;
-    right: 18px;
+    right: 20px;
     z-index: 4;
     background: var(--badge-grad);
     color: var(--badge-text);
-    padding: 12px 10px 18px;
-    font-size: 11px;
+    padding: 14px 12px 22px;
+    font-size: 13px;
     font-weight: 800;
-    line-height: 1.35;
+    line-height: 1.4;
     text-align: center;
     clip-path: polygon(0 0, 100% 0, 100% 82%, 50% 100%, 0 82%);
   }
@@ -542,33 +551,33 @@ BASE_STYLE = """
     display: flex;
     width: 100%;
     height: 100%;
-    min-height: 290px;
+    min-height: 340px;
     transition: transform 0.32s ease;
   }
 
   .slide-item {
     min-width: 100%;
-    min-height: 290px;
+    min-height: 340px;
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    padding: 20px 44px;
+    padding: 24px 48px;
     text-align: center;
     position: relative;
   }
 
   .slide-item img {
     width: 100%;
-    height: 290px;
+    height: 340px;
     object-fit: cover;
     display: block;
   }
 
   .slide-placeholder {
-    font-size: 14px;
-    font-weight: 700;
-    line-height: 1.6;
+    font-size: 17px;
+    font-weight: 800;
+    line-height: 1.7;
   }
 
   .arrow-btn {
@@ -576,55 +585,59 @@ BASE_STYLE = """
     top: 50%;
     transform: translateY(-50%);
     z-index: 4;
-    background: transparent;
+    width: 44px;
+    height: 44px;
+    background: rgba(255, 255, 255, 0.65);
     border: none;
-    color: var(--text-dark);
-    font-size: 28px;
+    border-radius: 999px;
+    color: #111827;
+    font-size: 22px;
     font-weight: 900;
     cursor: pointer;
-    padding: 6px;
-    line-height: 1;
-    text-shadow: 0 0 8px rgba(255, 255, 255, 0.85);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.2);
   }
 
   .arrow-prev {
-    left: 4px;
+    left: 6px;
   }
 
   .arrow-next {
-    right: 4px;
+    right: 6px;
   }
 
   .slider-dots {
     position: absolute;
-    bottom: 8px;
+    bottom: 12px;
     left: 50%;
     transform: translateX(-50%);
     z-index: 4;
     display: flex;
-    gap: 7px;
+    gap: 10px;
   }
 
   .dot-btn {
-    width: 9px;
-    height: 9px;
+    width: 12px;
+    height: 12px;
     border-radius: 999px;
     border: none;
     padding: 0;
     cursor: pointer;
-    background: rgba(17, 24, 39, 0.3);
+    background: rgba(17, 24, 39, 0.32);
   }
 
   .dot-btn.active {
     background: var(--text-dark);
-    transform: scale(1.2);
+    transform: scale(1.25);
   }
 
   .spin-actions {
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: 12px;
-    margin-top: 16px;
+    margin-top: 18px;
   }
 
   .spin-btn {
@@ -632,13 +645,13 @@ BASE_STYLE = """
     color: var(--text-dark);
     border: 1px solid var(--btn-border);
     border-radius: 999px;
-    padding: 12px 10px;
-    font-size: 13px;
+    padding: 15px 12px;
+    font-size: 16px;
     font-weight: 800;
-    line-height: 1.35;
+    line-height: 1.4;
     text-align: center;
     cursor: pointer;
-    box-shadow: 0 3px 8px rgba(0, 0, 0, 0.18);
+    box-shadow: 0 4px 10px rgba(0, 0, 0, 0.2);
   }
 
   .spin-btn:active {
@@ -646,37 +659,37 @@ BASE_STYLE = """
   }
 
   .result-box {
-    margin-top: 14px;
+    margin-top: 16px;
     background: var(--surface-card);
     color: var(--text-dark);
-    border-radius: 14px;
-    padding: 14px;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
+    border-radius: 16px;
+    padding: 16px;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
   }
 
   .result-list {
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
-    margin-top: 8px;
+    margin-top: 10px;
   }
 
   .result-chip {
     background: var(--surface-sub);
     color: var(--text-dark);
-    border-radius: 8px;
-    padding: 6px 10px;
-    font-size: 12px;
+    border-radius: 10px;
+    padding: 8px 12px;
+    font-size: 14px;
     font-weight: 700;
   }
 
   .bottom-nav {
     position: fixed;
     left: 50%;
-    bottom: 10px;
+    bottom: 12px;
     transform: translateX(-50%);
-    width: calc(100% - 24px);
-    max-width: 496px;
+    width: calc(100% - 28px);
+    max-width: 572px;
     display: grid;
     grid-template-columns: 1fr 1fr 1fr;
     gap: 10px;
@@ -687,43 +700,44 @@ BASE_STYLE = """
     background: var(--nav-bg);
     color: var(--nav-icon);
     text-decoration: none;
-    border-radius: 14px;
-    padding: 10px 8px;
+    border-radius: 16px;
+    padding: 14px 8px;
     display: flex;
     align-items: center;
     justify-content: center;
-    font-size: 20px;
+    font-size: 24px;
     font-weight: 800;
-    box-shadow: 0 4px 10px rgba(0, 0, 0, 0.22);
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.24);
   }
 
   .panel-card {
     background: var(--surface-card);
     color: var(--text-dark);
-    border-radius: 14px;
-    padding: 16px;
-    margin-top: 10px;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
+    border-radius: 16px;
+    padding: 18px;
+    margin-top: 12px;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.2);
   }
 
   .field-input {
     width: 100%;
-    padding: 10px 12px;
-    border-radius: 8px;
-    border: 1px solid rgba(0, 0, 0, 0.2);
+    padding: 13px 14px;
+    border-radius: 10px;
+    border: 1px solid rgba(0, 0, 0, 0.22);
     background: #ffffff;
     color: #111827;
-    font-size: 14px;
-    margin-bottom: 10px;
+    font-size: 16px;
+    margin-bottom: 12px;
   }
 
   .primary-btn {
+    width: 100%;
     background: var(--badge-grad);
     color: var(--badge-text);
     border: none;
-    border-radius: 10px;
-    padding: 10px 16px;
-    font-size: 13px;
+    border-radius: 12px;
+    padding: 14px 18px;
+    font-size: 16px;
     font-weight: 800;
     cursor: pointer;
   }
@@ -731,11 +745,11 @@ BASE_STYLE = """
   .flash-msg {
     background: #fef08a;
     color: #1f2937;
-    border-radius: 10px;
-    padding: 10px 12px;
-    font-size: 13px;
+    border-radius: 12px;
+    padding: 12px 14px;
+    font-size: 15px;
     font-weight: 700;
-    margin-bottom: 10px;
+    margin-bottom: 12px;
   }
 </style>
 """
@@ -745,17 +759,17 @@ THEME_DRAWER_AND_SCRIPT = """
 <aside id="drawerPanel" class="drawer-panel" aria-label="メニューとカラー設定">
   <div class="drawer-title">
     <span>メニュー・テーマ</span>
-    <button type="button" onclick="toggleDrawer(false)" style="border:none;background:transparent;font-size:18px;cursor:pointer;color:inherit;">✕</button>
+    <button type="button" onclick="toggleDrawer(false)" style="border:none;background:transparent;font-size:22px;cursor:pointer;color:inherit;padding:4px 8px;">✕</button>
   </div>
 
-  <div style="font-size:13px;font-weight:700;margin-bottom:8px;">
+  <div style="font-size:15px;font-weight:800;margin-bottom:10px;">
     ログイン中: {{ user.username if user else 'ゲスト' }}
   </div>
-  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
-    <a href="{{ url_for('login') }}" style="font-size:12px;font-weight:700;color:inherit;">ログイン切替</a>
-    <a href="{{ url_for('admin_login') }}" style="font-size:12px;font-weight:700;color:inherit;">管理者画面</a>
+  <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
+    <a href="{{ url_for('login') }}" style="font-size:14px;font-weight:800;color:inherit;">ログイン切替</a>
+    <a href="{{ url_for('admin_login') }}" style="font-size:14px;font-weight:800;color:inherit;">管理者画面</a>
     {% if user %}
-    <a href="{{ url_for('logout') }}" style="font-size:12px;font-weight:700;color:inherit;">ログアウト</a>
+    <a href="{{ url_for('logout') }}" style="font-size:14px;font-weight:800;color:inherit;">ログアウト</a>
     {% endif %}
   </div>
 
@@ -834,8 +848,8 @@ INDEX_TEMPLATE = (
     <div class="top-bar">
       <button type="button" class="hamburger-btn" aria-label="メニューを開く" onclick="toggleDrawer(true)">&#9776;</button>
       <div class="status-pills">
-        <div class="status-pill" id="ticketsPill">チケットの数 : {{ user.tickets if user else 0 }}</div>
-        <div class="status-pill" id="pointsPill">持ちポイントの数 : {{ user.points if user else 0 }}p</div>
+        <div class="status-pill" id="ticketsPill">チケット : {{ user.tickets if user else 0 }}</div>
+        <div class="status-pill" id="pointsPill">ポイント : {{ user.points if user else 0 }}p</div>
       </div>
     </div>
 
@@ -848,7 +862,7 @@ INDEX_TEMPLATE = (
     <div class="ranking-row">
       <div class="rank-star">{{ loop.index }}位</div>
       <div class="rank-bar">
-        <span>{{ item.username }}</span>
+        <span class="rank-name">{{ item.username }}</span>
         <span>{{ item.points }}p</span>
       </div>
     </div>
@@ -883,7 +897,7 @@ INDEX_TEMPLATE = (
               onerror="this.style.display='none'; this.nextElementSibling.style.display='block';"
             />
             <div class="slide-placeholder" style="display:none;">
-              ピックアップガチャの画像<br><span style="font-size:12px;opacity:0.8;">{{ s.caption }} ({{ s.period }})</span>
+              ピックアップガチャの画像<br><span style="font-size:14px;opacity:0.85;">{{ s.caption }} ({{ s.period }})</span>
             </div>
           </div>
           {% endfor %}
@@ -908,7 +922,7 @@ INDEX_TEMPLATE = (
     </div>
 
     <div class="result-box" id="resultBox" style="display:none;">
-      <div id="resultTitle" style="font-size:14px;font-weight:800;"></div>
+      <div id="resultTitle" style="font-size:16px;font-weight:800;"></div>
       <div class="result-list" id="resultList"></div>
     </div>
   </div>
@@ -984,8 +998,8 @@ INDEX_TEMPLATE = (
           return;
         }
 
-        document.getElementById("pointsPill").textContent = `持ちポイントの数 : ${data.points}p`;
-        document.getElementById("ticketsPill").textContent = `チケットの数 : ${data.tickets}`;
+        document.getElementById("pointsPill").textContent = `ポイント : ${data.points}p`;
+        document.getElementById("ticketsPill").textContent = `チケット : ${data.tickets}`;
 
         title.textContent = `${SLIDES_DATA[currentSlide]?.tab_label || "ピックアップ"} ${count}回結果`;
         list.innerHTML = (data.results || [])
@@ -1013,13 +1027,13 @@ SUBPAGE_TEMPLATE = (
     <div class="top-bar">
       <button type="button" class="hamburger-btn" aria-label="メニューを開く" onclick="toggleDrawer(true)">&#9776;</button>
       <div class="status-pills">
-        <div class="status-pill">チケットの数 : {{ user.tickets if user else 0 }}</div>
-        <div class="status-pill">持ちポイントの数 : {{ user.points if user else 0 }}p</div>
+        <div class="status-pill">チケット : {{ user.tickets if user else 0 }}</div>
+        <div class="status-pill">ポイント : {{ user.points if user else 0 }}p</div>
       </div>
     </div>
 
     <div class="panel-card">
-      <h2 style="margin:0 0 10px;font-size:17px;">{{ page_title }}</h2>
+      <h2 style="margin:0 0 12px;font-size:19px;">{{ page_title }}</h2>
       {% if message %}
       <div class="flash-msg">{{ message }}</div>
       {% endif %}
@@ -1082,7 +1096,7 @@ def login():
 
     body_html = """
     <form method="post">
-      <label style="display:block;font-size:13px;font-weight:700;margin-bottom:6px;">ユーザー名</label>
+      <label style="display:block;font-size:15px;font-weight:800;margin-bottom:8px;">ユーザー名</label>
       <input type="text" name="username" class="field-input" placeholder="例: yoyo_fan" required />
       <button type="submit" class="primary-btn">ログインしてはじめる</button>
     </form>
@@ -1168,7 +1182,7 @@ def ticket_page():
             msg = "チケットがありません。"
 
     body_html = f"""
-    <p style="font-size:13px;margin:0 0 12px;">所持チケット: <strong>{user.get("tickets", 0)}枚</strong></p>
+    <p style="font-size:15px;margin:0 0 14px;">所持チケット: <strong>{user.get("tickets", 0)}枚</strong></p>
     <form method="post">
       <button type="submit" class="primary-btn">チケットを1枚使う</button>
     </form>
@@ -1190,7 +1204,7 @@ def collection_page():
 
     items = list(user.get("collection") or [])
     if not items:
-        list_html = "<p style='font-size:13px;opacity:0.8;'>まだ獲得した景品はありません。ガチャを引いてみよう！</p>"
+        list_html = "<p style='font-size:15px;opacity:0.85;'>まだ獲得した景品はありません。ガチャを引いてみよう！</p>"
     else:
         chips = "".join([f"<span class='result-chip'>{name}</span>" for name in items])
         list_html = f"<div class='result-list'>{chips}</div>"
@@ -1217,7 +1231,7 @@ def admin_login():
 
     body_html = """
     <form method="post">
-      <label style="display:block;font-size:13px;font-weight:700;margin-bottom:6px;">管理者パスワード</label>
+      <label style="display:block;font-size:15px;font-weight:800;margin-bottom:8px;">管理者パスワード</label>
       <input type="password" name="password" class="field-input" required />
       <button type="submit" class="primary-btn">管理者ログイン</button>
     </form>
@@ -1269,11 +1283,11 @@ def admin_dashboard():
 
     body_html = """
     <form method="post">
-      <label style="display:block;font-size:13px;font-weight:700;margin-bottom:4px;">対象ユーザー名</label>
+      <label style="display:block;font-size:15px;font-weight:800;margin-bottom:6px;">対象ユーザー名</label>
       <input type="text" name="target_user" class="field-input" required />
-      <label style="display:block;font-size:13px;font-weight:700;margin-bottom:4px;">追加ポイント</label>
+      <label style="display:block;font-size:15px;font-weight:800;margin-bottom:6px;">追加ポイント</label>
       <input type="number" name="add_points" class="field-input" value="1000" />
-      <label style="display:block;font-size:13px;font-weight:700;margin-bottom:4px;">追加チケット</label>
+      <label style="display:block;font-size:15px;font-weight:800;margin-bottom:6px;">追加チケット</label>
       <input type="number" name="add_tickets" class="field-input" value="1" />
       <button type="submit" class="primary-btn">反映する</button>
     </form>
