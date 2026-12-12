@@ -1,5 +1,7 @@
 import os
 import random
+import hashlib
+from datetime import datetime, timedelta
 from functools import wraps
 import requests
 from flask import (
@@ -14,41 +16,68 @@ from flask import (
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "yoyo-gatya-secret-key-2026")
+app.permanent_session_lifetime = timedelta(days=180)
 
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
 ADMIN_PASS = os.environ.get("ADMIN_PASS", "miwa-admin")
 
-PICKUP_SLIDES = [
+DEFAULT_SLIDES = [
     {
         "id": 1,
         "tab_label": "PU 1",
         "period": "12/13 〜 12/20",
         "image_url": "/static/pickup1.png",
-        "caption": "ピックアップガチャ 第1弾",
+        "caption": "ピックアップ1 画像",
     },
     {
         "id": 2,
         "tab_label": "PU 2",
         "period": "12/21 〜 12/28",
         "image_url": "/static/pickup2.png",
-        "caption": "ピックアップガチャ 第2弾",
-    },
-    {
-        "id": 3,
-        "tab_label": "SP",
-        "period": "期間限定開催中",
-        "image_url": "/static/pickup3.png",
-        "caption": "スペシャルピックアップ",
+        "caption": "ピックアップ2 画像",
     },
 ]
 
 DEFAULT_PRIZES = [
-    {"id": 1, "name": "SSR 限定アクスタ", "rarity": "SSR", "weight": 8, "points_value": 500},
-    {"id": 2, "name": "SR ブロマイド", "rarity": "SR", "weight": 22, "points_value": 200},
-    {"id": 3, "name": "R 缶バッジ", "rarity": "R", "weight": 35, "points_value": 80},
-    {"id": 4, "name": "N ステッカー", "rarity": "N", "weight": 35, "points_value": 30},
+    {"id": 1, "name": "SSR 限定アクスタ", "rarity": "SSR", "tier": "hit", "weight": 8, "image_url": ""},
+    {"id": 2, "name": "SR ブロマイド", "rarity": "SR", "tier": "normal", "weight": 22, "image_url": ""},
+    {"id": 3, "name": "R 缶バッジ", "rarity": "R", "tier": "normal", "weight": 35, "image_url": ""},
+    {"id": 4, "name": "N ステッカー", "rarity": "N", "tier": "miss", "weight": 35, "image_url": ""},
 ]
+
+DEFAULT_TICKET_ITEMS = [
+    {"id": 1, "title": "限定ボイス", "desc": "チケットで交換できる特典ボイスです。", "cost": 3, "need_chat": False},
+    {"id": 2, "title": "個別メッセージ枠", "desc": "交換後に管理者とチャットでやり取りできます。", "cost": 10, "need_chat": True},
+]
+
+DEFAULT_ANNOUNCEMENTS = [
+    {
+        "id": 1,
+        "title": "初配信日決定!",
+        "date": "2026年12月20日",
+        "body": "初配信の日程が決定しました！当日はガチャ企画も予定しています。",
+        "target": "all",
+    },
+    {
+        "id": 2,
+        "title": "枠回り開始!",
+        "date": "2026年12月15日",
+        "body": "配信枠回りを開始しました。参加ポイントはログインコードで反映されます。",
+        "target": "all",
+    },
+    {
+        "id": 3,
+        "title": "ヨヨの開発に苦戦する...",
+        "date": "2026年12月10日",
+        "body": "スマホでも見やすく遊べるように調整を進めています。",
+        "target": "all",
+    },
+]
+
+
+def hash_pw(raw_pw: str) -> str:
+    return hashlib.sha256((raw_pw or "").encode("utf-8")).hexdigest()
 
 
 def sb_headers():
@@ -104,80 +133,137 @@ def sb_post(table, payload):
     return None
 
 
+def get_app_settings():
+    settings = {
+        "loading_gif_url": session.get("loading_gif_url", ""),
+        "pickup1_period": session.get("pickup1_period", "12/13 〜 12/20"),
+        "pickup2_period": session.get("pickup2_period", "12/21 〜 12/28"),
+    }
+    rows = sb_get("app_settings", {"select": "*"})
+    if rows:
+        for r in rows:
+            k = r.get("key")
+            v = r.get("value", "")
+            if k in settings and v:
+                settings[k] = v
+    return settings
+
+
+def save_app_setting(key: str, value: str):
+    session[key] = value
+    if not sb_configured():
+        return
+    existing = sb_get("app_settings", {"key": f"eq.{key}", "select": "*"})
+    if existing:
+        sb_patch("app_settings", "key", key, {"value": value})
+    else:
+        sb_post("app_settings", {"key": key, "value": value})
+
+
+def get_slides():
+    st = get_app_settings()
+    return [
+        {
+            "id": 1,
+            "tab_label": "PU 1",
+            "period": st["pickup1_period"],
+            "image_url": "/static/pickup1.png",
+            "caption": "ピックアップ1 画像",
+        },
+        {
+            "id": 2,
+            "tab_label": "PU 2",
+            "period": st["pickup2_period"],
+            "image_url": "/static/pickup2.png",
+            "caption": "ピックアップ2 画像",
+        },
+    ]
+
+
+def lookup_login_code(code: str):
+    clean = (code or "").strip()
+    if not clean:
+        return None
+    rows = sb_get("point_codes", {"code": f"eq.{clean}", "select": "*"})
+    if rows and len(rows) > 0:
+        return rows[0]
+    return None
+
+
 def get_current_user():
+    session.permanent = True
+    uid = session.get("uid")
     username = session.get("user")
     if not username:
         return None
+
     rows = sb_get("users", {"username": f"eq.{username}", "select": "*"})
     if rows and len(rows) > 0:
-        return rows[0]
+        u = rows[0]
+        u.setdefault("points", 0)
+        u.setdefault("tickets", 0)
+        u.setdefault("total_points", int(u.get("points", 0) or 0))
+        u.setdefault("login_code", session.get("login_code", ""))
+        u.setdefault("icon_url", session.get("icon_url", ""))
+        u.setdefault("collection", [])
+        u.setdefault("history", [])
+        return u
+
+    pts = int(session.get("fb_points", 0))
     return {
+        "id": uid or username,
         "username": username,
-        "points": int(session.get("fallback_points", 1000)),
-        "tickets": int(session.get("fallback_tickets", 1)),
-        "monthly_points": int(session.get("fallback_monthly_points", 1000)),
-        "collection": session.get("fallback_collection", []),
+        "login_code": session.get("login_code", ""),
+        "points": pts,
+        "tickets": int(session.get("fb_tickets", 0)),
+        "total_points": int(session.get("fb_total_points", pts)),
+        "icon_url": session.get("icon_url", ""),
+        "collection": session.get("fb_collection", []),
+        "history": session.get("fb_history", []),
     }
 
 
-def update_user_state(username, points, tickets, monthly_points, collection):
-    session["fallback_points"] = points
-    session["fallback_tickets"] = tickets
-    session["fallback_monthly_points"] = monthly_points
-    session["fallback_collection"] = collection
-    sb_patch(
-        "users",
-        "username",
-        username,
-        {
-            "points": points,
-            "tickets": tickets,
-            "monthly_points": monthly_points,
-            "collection": collection,
-        },
-    )
+def save_user_data(user_obj: dict):
+    session.permanent = True
+    session["user"] = user_obj["username"]
+    session["login_code"] = user_obj.get("login_code", "")
+    session["icon_url"] = user_obj.get("icon_url", "")
+    session["fb_points"] = int(user_obj.get("points", 0))
+    session["fb_tickets"] = int(user_obj.get("tickets", 0))
+    session["fb_total_points"] = int(user_obj.get("total_points", 0))
+    session["fb_collection"] = user_obj.get("collection", [])
+    session["fb_history"] = user_obj.get("history", [])
 
-
-def get_ranking():
-    rows = sb_get(
-        "users",
-        {"select": "username,monthly_points,points", "order": "monthly_points.desc", "limit": 3},
-    )
-    if rows and len(rows) > 0:
-        result = []
-        for r in rows[:3]:
-            pts = r.get("monthly_points")
-            if pts is None:
-                pts = r.get("points", 0)
-            result.append({"username": r.get("username", "---"), "points": int(pts or 0)})
-        while len(result) < 3:
-            result.append({"username": "---", "points": 0})
-        return result
-
-    current = session.get("user") or "(登録ユーザー名)"
-    cur_pts = int(session.get("fallback_monthly_points", 1000))
-    return [
-        {"username": current, "points": cur_pts},
-        {"username": "---", "points": 0},
-        {"username": "---", "points": 0},
-    ]
+    if sb_configured():
+        sb_patch(
+            "users",
+            "username",
+            user_obj["username"],
+            {
+                "points": int(user_obj.get("points", 0)),
+                "tickets": int(user_obj.get("tickets", 0)),
+                "monthly_points": int(user_obj.get("total_points", 0)),
+                "collection": user_obj.get("collection", []),
+            },
+        )
 
 
 def get_prizes():
     rows = sb_get("prizes", {"select": "*", "order": "id.asc"})
     if rows and len(rows) > 0:
-        cleaned = []
+        out = []
         for p in rows:
-            cleaned.append(
+            out.append(
                 {
                     "id": p.get("id"),
                     "name": p.get("name", "景品"),
                     "rarity": p.get("rarity", "N"),
+                    "tier": p.get("tier", "normal"),
                     "weight": max(1, int(p.get("weight", 10) or 10)),
-                    "points_value": int(p.get("points_value", 50) or 50),
+                    "image_url": p.get("image_url", ""),
                 }
             )
-        return cleaned
+        return out
     return DEFAULT_PRIZES
 
 
@@ -196,76 +282,91 @@ def admin_required(f):
     return decorated
 
 
-BASE_STYLE = """
+COMMON_CSS = """
 <style>
   :root {
-    --bg-main: linear-gradient(160deg, #162a6d 0%, #2b59c3 55%, #5c8df6 100%);
-    --bg-pattern: rgba(255, 255, 255, 0.08);
-    --surface-card: #d9dce2;
-    --surface-sub: #c7cdd8;
-    --text-dark: #111827;
-    --text-light: #ffffff;
-    --badge-grad: linear-gradient(180deg, #7c6cf0 0%, #6be0d4 100%);
-    --badge-text: #111827;
-    --nav-bg: #b8e8dc;
-    --nav-icon: #111827;
-    --btn-border: rgba(255, 255, 255, 0.25);
+    --bg-main: linear-gradient(160deg, #0b2469 0%, #1d4ed8 52%, #60a5fa 100%);
+    --card-bg: #c7dcff;
+    --card-border: #67e8f9;
+    --card-shadow: #4f77d4;
+    --pill-bg: #9db4d8;
+    --pill-text: #111827;
+    --banner-bg: #c9defc;
+    --banner-text: #090d16;
+    --btn-bg: #c9defc;
+    --btn-shadow: #fde68a;
+    --nav-bg: #c4f7f9;
+    --nav-text: #111827;
+    --text-on-bg: #ffffff;
+    --text-on-card: #090d16;
   }
 
   body[data-theme="candy"] {
-    --bg-main: linear-gradient(160deg, #ff7eb3 0%, #ff9a76 55%, #ffd166 100%);
-    --bg-pattern: rgba(255, 255, 255, 0.14);
-    --surface-card: #fff7ed;
-    --surface-sub: #ffedd5;
-    --text-dark: #29151c;
-    --text-light: #ffffff;
-    --badge-grad: linear-gradient(180deg, #ff5e99 0%, #ffbe55 100%);
-    --badge-text: #1f1016;
-    --nav-bg: #fde68a;
-    --nav-icon: #29151c;
-    --btn-border: rgba(255, 255, 255, 0.45);
+    --bg-main: linear-gradient(160deg, #ff6fa5 0%, #ff9b71 52%, #ffd166 100%);
+    --card-bg: #fff5eb;
+    --card-border: #ff85b3;
+    --card-shadow: #f59e0b;
+    --pill-bg: #fde68a;
+    --pill-text: #29151c;
+    --banner-bg: #fff1d6;
+    --banner-text: #29151c;
+    --btn-bg: #ffe4ec;
+    --btn-shadow: #fde68a;
+    --nav-bg: #fef08a;
+    --nav-text: #29151c;
+    --text-on-bg: #ffffff;
+    --text-on-card: #29151c;
   }
 
   body[data-theme="neon"] {
-    --bg-main: linear-gradient(160deg, #0b0f24 0%, #191638 55%, #28144a 100%);
-    --bg-pattern: rgba(0, 245, 212, 0.07);
-    --surface-card: #1e243b;
-    --surface-sub: #2a3252;
-    --text-dark: #f8fafc;
-    --text-light: #f8fafc;
-    --badge-grad: linear-gradient(180deg, #00f5d4 0%, #9b5de5 100%);
-    --badge-text: #0b0f24;
+    --bg-main: linear-gradient(160deg, #090c1c 0%, #171336 52%, #2b124c 100%);
+    --card-bg: #1c2340;
+    --card-border: #00f5d4;
+    --card-shadow: #9b5de5;
+    --pill-bg: #2a335c;
+    --pill-text: #f8fafc;
+    --banner-bg: #26214d;
+    --banner-text: #00f5d4;
+    --btn-bg: #232c52;
+    --btn-shadow: #00f5d4;
     --nav-bg: #312e81;
-    --nav-icon: #f8fafc;
-    --btn-border: rgba(0, 245, 212, 0.35);
+    --nav-text: #f8fafc;
+    --text-on-bg: #f8fafc;
+    --text-on-card: #f8fafc;
   }
 
   body[data-theme="pastel"] {
-    --bg-main: linear-gradient(160deg, #d8d4f2 0%, #e7d9f0 55%, #d6ece8 100%);
-    --bg-pattern: rgba(255, 255, 255, 0.28);
-    --surface-card: #faf8ff;
-    --surface-sub: #efeafd;
-    --text-dark: #2d2a3e;
-    --text-light: #2d2a3e;
-    --badge-grad: linear-gradient(180deg, #b8a9f5 0%, #9de3d8 100%);
-    --badge-text: #231f36;
-    --nav-bg: #d8f3dc;
-    --nav-icon: #231f36;
-    --btn-border: rgba(45, 42, 62, 0.14);
+    --bg-main: linear-gradient(160deg, #d6d2f8 0%, #ead8f4 52%, #d4f0ea 100%);
+    --card-bg: #ffffff;
+    --card-border: #a5f3fc;
+    --card-shadow: #c4b5fd;
+    --pill-bg: #ede9fe;
+    --pill-text: #231f36;
+    --banner-bg: #f5f3ff;
+    --banner-text: #231f36;
+    --btn-bg: #ecfeff;
+    --btn-shadow: #fbcfe8;
+    --nav-bg: #dcfce7;
+    --nav-text: #231f36;
+    --text-on-bg: #231f36;
+    --text-on-card: #231f36;
   }
 
   body[data-theme="gold"] {
-    --bg-main: linear-gradient(160deg, #141726 0%, #232942 55%, #3a3222 100%);
-    --bg-pattern: rgba(245, 196, 81, 0.08);
-    --surface-card: #f4efe2;
-    --surface-sub: #e6dec8;
-    --text-dark: #1f1b14;
-    --text-light: #fff8e7;
-    --badge-grad: linear-gradient(180deg, #f5c451 0%, #d4942a 100%);
-    --badge-text: #1f1b14;
+    --bg-main: linear-gradient(160deg, #111524 0%, #1f2740 52%, #3b301b 100%);
+    --card-bg: #faf5e6;
+    --card-border: #f5c451;
+    --card-shadow: #b47b1e;
+    --pill-bg: #f3dfb0;
+    --pill-text: #1f1b14;
+    --banner-bg: #fff8e1;
+    --banner-text: #1f1b14;
+    --btn-bg: #fef3c7;
+    --btn-shadow: #d97706;
     --nav-bg: #f3dfb0;
-    --nav-icon: #1f1b14;
-    --btn-border: rgba(245, 196, 81, 0.45);
+    --nav-text: #1f1b14;
+    --text-on-bg: #fff8e7;
+    --text-on-card: #1f1b14;
   }
 
   * {
@@ -276,13 +377,11 @@ BASE_STYLE = """
   body {
     margin: 0;
     min-height: 100vh;
-    font-size: 16px;
     font-family: "Hiragino Kaku Gothic ProN", "Yu Gothic", "Meiryo", sans-serif;
     background: var(--bg-main);
-    color: var(--text-light);
-    transition: background 0.25s ease, color 0.25s ease;
-    position: relative;
+    color: var(--text-on-bg);
     overflow-x: hidden;
+    position: relative;
   }
 
   body::before {
@@ -291,931 +390,986 @@ BASE_STYLE = """
     inset: 0;
     pointer-events: none;
     background-image:
-      linear-gradient(45deg, var(--bg-pattern) 25%, transparent 25%),
-      linear-gradient(-45deg, var(--bg-pattern) 25%, transparent 25%),
-      linear-gradient(45deg, transparent 75%, var(--bg-pattern) 75%),
-      linear-gradient(-45deg, transparent 75%, var(--bg-pattern) 75%);
-    background-size: 56px 56px;
-    background-position: 0 0, 0 28px, 28px -28px, -28px 0;
+      linear-gradient(45deg, rgba(125, 211, 252, 0.14) 2px, transparent 2px),
+      linear-gradient(-45deg, rgba(125, 211, 252, 0.14) 2px, transparent 2px);
+    background-size: 92px 92px;
     z-index: 0;
   }
 
-  .app-shell {
-    position: relative;
-    z-index: 1;
-    width: 100%;
-    max-width: 600px;
-    margin: 0 auto;
-    min-height: 100vh;
-    padding: 14px 14px 108px;
+  #customBgLayer {
+    position: fixed;
+    inset: 0;
+    background-size: cover;
+    background-position: center;
+    opacity: 0.35;
+    pointer-events: none;
+    z-index: 0;
+    display: none;
   }
 
-  .top-bar {
+  #loadingOverlay {
+    position: fixed;
+    inset: 0;
+    z-index: 90;
+    background: var(--bg-main);
     display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    margin-bottom: 14px;
-  }
-
-  .hamburger-btn {
-    width: 50px;
-    height: 48px;
-    background: transparent;
-    border: none;
-    color: var(--text-light);
-    font-size: 30px;
-    line-height: 1;
-    cursor: pointer;
-    display: flex;
+    flex-direction: column;
     align-items: center;
     justify-content: center;
-    flex-shrink: 0;
+    gap: 14px;
+    transition: opacity 0.25s ease;
   }
 
-  .status-pills {
+  #loadingOverlay.hidden {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .page-wrap {
+    position: relative;
+    z-index: 1;
+    max-width: 540px;
+    margin: 0 auto;
+    min-height: 100vh;
+    padding: 0 14px 128px;
+  }
+
+  .header-row {
     display: flex;
-    gap: 8px;
-    flex-wrap: wrap;
-    justify-content: flex-end;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
   }
 
-  .status-pill {
-    background: var(--surface-card);
-    color: var(--text-dark);
+  .arrow-banner {
+    background: var(--banner-bg);
+    color: var(--banner-text);
+    font-size: 24px;
+    font-weight: 900;
+    padding: 14px 36px 14px 20px;
+    clip-path: polygon(0 0, calc(100% - 28px) 0, 100% 50%, calc(100% - 28px) 100%, 0 100%);
+    box-shadow: 0 4px 10px rgba(0, 0, 0, 0.22);
+  }
+
+  .stat-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-top: 8px;
+  }
+
+  .stat-pill {
+    background: var(--pill-bg);
+    color: var(--pill-text);
     border-radius: 999px;
-    padding: 9px 15px;
+    padding: 8px 16px;
     font-size: 13px;
     font-weight: 800;
-    box-shadow: 0 2px 7px rgba(0, 0, 0, 0.18);
+    text-align: center;
+    box-shadow: 0 3px 7px rgba(0, 0, 0, 0.2);
   }
 
-  .drawer-backdrop {
+  .menu-trigger-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+
+  .hamburger-lines {
+    width: 48px;
+    height: 44px;
+    background: transparent;
+    border: none;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    padding: 6px 4px;
+  }
+
+  .hamburger-lines span {
+    display: block;
+    height: 5px;
+    width: 100%;
+    background: #ffffff;
+    border-radius: 999px;
+    box-shadow: 0 2px 4px rgba(0, 0, 0, 0.3);
+  }
+
+  .bell-badge {
+    background: #ef4444;
+    color: #ffffff;
+    border-radius: 999px;
+    padding: 4px 10px;
+    font-size: 13px;
+    font-weight: 900;
+    display: none;
+  }
+
+  .bell-badge.show {
+    display: inline-block;
+  }
+
+  .side-backdrop {
     display: none;
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.55);
-    z-index: 40;
+    background: rgba(0, 0, 0, 0.45);
+    z-index: 60;
   }
 
-  .drawer-backdrop.open {
+  .side-backdrop.open {
     display: block;
   }
 
-  .drawer-panel {
+  .side-menu {
     position: fixed;
     top: 0;
-    left: -320px;
-    width: 300px;
-    max-width: 86vw;
+    left: -340px;
+    width: 310px;
+    max-width: 85vw;
     height: 100vh;
-    background: var(--surface-card);
-    color: var(--text-dark);
-    z-index: 50;
+    background: #f8fafc;
+    color: #090d16;
+    z-index: 70;
     padding: 20px 18px;
     overflow-y: auto;
     transition: left 0.25s ease;
-    box-shadow: 4px 0 18px rgba(0, 0, 0, 0.3);
+    box-shadow: 4px 0 18px rgba(0, 0, 0, 0.35);
   }
 
-  .drawer-panel.open {
+  .side-menu.open {
     left: 0;
   }
 
-  .drawer-title {
-    font-size: 17px;
-    font-weight: 800;
-    margin: 0 0 14px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
+  .side-close {
+    background: transparent;
+    border: none;
+    font-size: 38px;
+    line-height: 1;
+    color: #60a5fa;
+    cursor: pointer;
+    display: block;
+    margin-left: auto;
   }
 
-  .drawer-section-label {
-    font-size: 13px;
-    font-weight: 800;
-    opacity: 0.8;
-    margin: 16px 0 10px;
-  }
-
-  .theme-grid {
-    display: grid;
-    grid-template-columns: 1fr;
-    gap: 10px;
-  }
-
-  .theme-btn {
+  .side-item-btn {
     width: 100%;
-    text-align: left;
-    padding: 13px 14px;
+    background: #ffffff;
+    color: #090d16;
+    border: 1px solid #cbd5e1;
     border-radius: 12px;
-    border: 2px solid transparent;
-    background: var(--surface-sub);
-    color: var(--text-dark);
-    font-size: 15px;
-    font-weight: 800;
+    padding: 14px 14px;
+    margin-bottom: 10px;
+    font-size: 17px;
+    font-weight: 900;
+    text-align: center;
     cursor: pointer;
     display: flex;
     align-items: center;
-    justify-content: space-between;
+    justify-content: center;
+    gap: 8px;
+    text-decoration: none;
   }
 
-  .theme-btn.active {
-    border-color: #2563eb;
-    box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.24);
-  }
-
-  .theme-swatch {
-    width: 44px;
-    height: 20px;
+  .red-dot {
+    width: 10px;
+    height: 10px;
     border-radius: 999px;
-    border: 1px solid rgba(0, 0, 0, 0.2);
-    flex-shrink: 0;
+    background: #ef4444;
+    display: inline-block;
   }
 
-  .ranking-heading {
-    text-align: center;
-    font-size: 21px;
-    font-weight: 800;
-    margin: 6px 0 14px;
-    letter-spacing: 0.03em;
-    text-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
+  .blue-frame {
+    background: var(--card-bg);
+    color: var(--text-on-card);
+    border: 3px solid var(--card-border);
+    border-radius: 26px;
+    padding: 20px 18px;
+    box-shadow: 7px 9px 0 var(--card-shadow);
   }
 
-  .ranking-row {
+  .gacha-stage {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 10px;
-    margin-bottom: 10px;
+    margin-top: 8px;
   }
 
-  .rank-star {
-    width: 66px;
-    height: 52px;
-    background: var(--surface-card);
-    color: var(--text-dark);
+  .slant-tabs {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    width: 72px;
+    flex-shrink: 0;
+    padding-top: 24px;
+  }
+
+  .slant-tab {
+    background: #f9c5d8;
+    color: #090d16;
+    border: none;
+    padding: 16px 6px;
+    font-size: 13px;
+    font-weight: 900;
+    line-height: 1.35;
+    cursor: pointer;
+    transform: skewY(14deg);
+    box-shadow: 3px 4px 0 rgba(0, 0, 0, 0.22);
+  }
+
+  .slant-tab.alt {
+    background: #d8c8f5;
+  }
+
+  .slant-tab.active {
+    outline: 3px solid #ffffff;
+  }
+
+  .pickup-card {
+    position: relative;
+    flex: 1;
+    min-height: 360px;
+    background: var(--card-bg);
+    color: #be123c;
+    border: 3px solid var(--card-border);
+    border-radius: 24px;
+    box-shadow: 7px 9px 0 var(--card-shadow);
+    overflow: hidden;
     display: flex;
     align-items: center;
     justify-content: center;
-    font-size: 14px;
-    font-weight: 800;
-    flex-shrink: 0;
-    clip-path: polygon(50% 0%, 62% 38%, 100% 50%, 62% 62%, 50% 100%, 38% 62%, 0% 50%, 38% 38%);
+    padding: 24px;
+    text-align: center;
   }
 
-  .rank-bar {
-    flex: 1;
-    min-width: 0;
-    background: var(--surface-card);
-    color: var(--text-dark);
-    border-radius: 999px;
-    padding: 12px 18px;
-    font-size: 15px;
-    font-weight: 800;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    box-shadow: 0 2px 7px rgba(0, 0, 0, 0.16);
+  .period-ribbon {
+    position: absolute;
+    top: -2px;
+    right: 22px;
+    background: linear-gradient(180deg, #818cf8 0%, #67e8f9 100%);
+    color: #090d16;
+    font-size: 13px;
+    font-weight: 900;
+    line-height: 1.35;
+    padding: 14px 12px 22px;
+    clip-path: polygon(0 0, 100% 0, 100% 80%, 50% 100%, 0 80%);
   }
 
-  .rank-name {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .main-stage {
-    display: flex;
-    gap: 8px;
-    align-items: flex-start;
-    margin-top: 16px;
-  }
-
-  .left-tabs {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    width: 72px;
-    flex-shrink: 0;
+  .spin-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px;
     margin-top: 22px;
   }
 
-  .pickup-tab-btn {
-    background: var(--surface-card);
-    color: var(--text-dark);
-    border: 2px solid transparent;
-    border-radius: 999px;
-    padding: 12px 6px;
-    font-size: 13px;
-    font-weight: 800;
-    cursor: pointer;
-    text-align: center;
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18);
-    transition: transform 0.15s ease, border-color 0.15s ease;
-  }
-
-  .pickup-tab-btn.active {
-    border-color: #2563eb;
-    transform: translateX(3px);
-  }
-
-  .slider-box {
-    position: relative;
-    flex: 1;
-    min-width: 0;
-    background: var(--surface-card);
-    color: var(--text-dark);
-    border-radius: 14px;
-    overflow: hidden;
-    min-height: 340px;
-    box-shadow: 0 5px 16px rgba(0, 0, 0, 0.24);
-  }
-
-  .pickup-badge {
-    position: absolute;
-    top: 0;
-    right: 20px;
-    z-index: 4;
-    background: var(--badge-grad);
-    color: var(--badge-text);
-    padding: 14px 12px 22px;
-    font-size: 13px;
-    font-weight: 800;
-    line-height: 1.4;
-    text-align: center;
-    clip-path: polygon(0 0, 100% 0, 100% 82%, 50% 100%, 0 82%);
-  }
-
-  .slider-track {
-    display: flex;
-    width: 100%;
-    height: 100%;
-    min-height: 340px;
-    transition: transform 0.32s ease;
-  }
-
-  .slide-item {
-    min-width: 100%;
-    min-height: 340px;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    padding: 24px 48px;
-    text-align: center;
-    position: relative;
-  }
-
-  .slide-item img {
-    width: 100%;
-    height: 340px;
-    object-fit: cover;
-    display: block;
-  }
-
-  .slide-placeholder {
-    font-size: 17px;
-    font-weight: 800;
-    line-height: 1.7;
-  }
-
-  .arrow-btn {
-    position: absolute;
-    top: 50%;
-    transform: translateY(-50%);
-    z-index: 4;
-    width: 44px;
-    height: 44px;
-    background: rgba(255, 255, 255, 0.65);
+  .spin-pill {
+    background: var(--btn-bg);
+    color: var(--banner-text);
     border: none;
     border-radius: 999px;
-    color: #111827;
-    font-size: 22px;
-    font-weight: 900;
-    cursor: pointer;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.2);
-  }
-
-  .arrow-prev {
-    left: 6px;
-  }
-
-  .arrow-next {
-    right: 6px;
-  }
-
-  .slider-dots {
-    position: absolute;
-    bottom: 12px;
-    left: 50%;
-    transform: translateX(-50%);
-    z-index: 4;
-    display: flex;
-    gap: 10px;
-  }
-
-  .dot-btn {
-    width: 12px;
-    height: 12px;
-    border-radius: 999px;
-    border: none;
-    padding: 0;
-    cursor: pointer;
-    background: rgba(17, 24, 39, 0.32);
-  }
-
-  .dot-btn.active {
-    background: var(--text-dark);
-    transform: scale(1.25);
-  }
-
-  .spin-actions {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 12px;
-    margin-top: 18px;
-  }
-
-  .spin-btn {
-    background: var(--surface-card);
-    color: var(--text-dark);
-    border: 1px solid var(--btn-border);
-    border-radius: 999px;
-    padding: 15px 12px;
+    padding: 16px 10px;
     font-size: 16px;
-    font-weight: 800;
+    font-weight: 900;
     line-height: 1.4;
-    text-align: center;
     cursor: pointer;
-    box-shadow: 0 4px 10px rgba(0, 0, 0, 0.2);
+    box-shadow: 5px 6px 0 var(--btn-shadow);
   }
 
-  .spin-btn:active {
-    transform: scale(0.98);
-  }
-
-  .result-box {
-    margin-top: 16px;
-    background: var(--surface-card);
-    color: var(--text-dark);
-    border-radius: 16px;
-    padding: 16px;
-    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
-  }
-
-  .result-list {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    margin-top: 10px;
-  }
-
-  .result-chip {
-    background: var(--surface-sub);
-    color: var(--text-dark);
-    border-radius: 10px;
-    padding: 8px 12px;
-    font-size: 14px;
-    font-weight: 700;
-  }
-
-  .bottom-nav {
+  .bottom-bar {
     position: fixed;
     left: 50%;
     bottom: 12px;
     transform: translateX(-50%);
-    width: calc(100% - 28px);
-    max-width: 572px;
+    width: calc(100% - 24px);
+    max-width: 516px;
     display: grid;
     grid-template-columns: 1fr 1fr 1fr;
     gap: 10px;
-    z-index: 30;
+    z-index: 40;
   }
 
-  .nav-item {
+  .bottom-btn {
     background: var(--nav-bg);
-    color: var(--nav-icon);
+    color: var(--nav-text);
     text-decoration: none;
-    border-radius: 16px;
-    padding: 14px 8px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-size: 24px;
-    font-weight: 800;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.24);
+    border-radius: 20px;
+    padding: 16px 6px;
+    font-size: 14px;
+    font-weight: 900;
+    text-align: center;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.28);
   }
 
-  .panel-card {
-    background: var(--surface-card);
-    color: var(--text-dark);
-    border-radius: 16px;
-    padding: 18px;
-    margin-top: 12px;
-    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.2);
+  .bottom-btn.active-tab {
+    border: 3px solid transparent;
+    background-image: linear-gradient(var(--nav-bg), var(--nav-bg)), linear-gradient(90deg, #fde047, #f472b6);
+    background-origin: border-box;
+    background-clip: padding-box, border-box;
   }
 
-  .field-input {
+  .input-box {
     width: 100%;
-    padding: 13px 14px;
-    border-radius: 10px;
-    border: 1px solid rgba(0, 0, 0, 0.22);
     background: #ffffff;
-    color: #111827;
-    font-size: 16px;
-    margin-bottom: 12px;
-  }
-
-  .primary-btn {
-    width: 100%;
-    background: var(--badge-grad);
-    color: var(--badge-text);
+    color: #090d16;
     border: none;
-    border-radius: 12px;
-    padding: 14px 18px;
+    border-radius: 14px;
+    padding: 14px 16px;
     font-size: 16px;
-    font-weight: 800;
-    cursor: pointer;
+    margin-bottom: 14px;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.12);
   }
 
-  .flash-msg {
-    background: #fef08a;
-    color: #1f2937;
-    border-radius: 12px;
-    padding: 12px 14px;
-    font-size: 15px;
-    font-weight: 700;
-    margin-bottom: 12px;
+  .sub-panel {
+    display: none;
+    margin-top: 14px;
+  }
+
+  .sub-panel.open {
+    display: block;
   }
 </style>
 """
 
-THEME_DRAWER_AND_SCRIPT = """
-<div id="drawerBackdrop" class="drawer-backdrop" onclick="toggleDrawer(false)"></div>
-<aside id="drawerPanel" class="drawer-panel" aria-label="メニューとカラー設定">
-  <div class="drawer-title">
-    <span>メニュー・テーマ</span>
-    <button type="button" onclick="toggleDrawer(false)" style="border:none;background:transparent;font-size:22px;cursor:pointer;color:inherit;padding:4px 8px;">✕</button>
-  </div>
 
-  <div style="font-size:15px;font-weight:800;margin-bottom:10px;">
-    ログイン中: {{ user.username if user else 'ゲスト' }}
-  </div>
-  <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
-    <a href="{{ url_for('login') }}" style="font-size:14px;font-weight:800;color:inherit;">ログイン切替</a>
-    <a href="{{ url_for('admin_login') }}" style="font-size:14px;font-weight:800;color:inherit;">管理者画面</a>
-    {% if user %}
-    <a href="{{ url_for('logout') }}" style="font-size:14px;font-weight:800;color:inherit;">ログアウト</a>
-    {% endif %}
-  </div>
-
-  <div class="drawer-section-label">カラーテンプレートを選択</div>
-  <div class="theme-grid">
-    <button type="button" class="theme-btn" data-theme-choice="royal" onclick="setTheme('royal')">
-      <span>ロイヤルブルー</span>
-      <span class="theme-swatch" style="background:linear-gradient(90deg,#162a6d,#5c8df6);"></span>
-    </button>
-    <button type="button" class="theme-btn" data-theme-choice="candy" onclick="setTheme('candy')">
-      <span>ポップ＆キャンディ</span>
-      <span class="theme-swatch" style="background:linear-gradient(90deg,#ff7eb3,#ffd166);"></span>
-    </button>
-    <button type="button" class="theme-btn" data-theme-choice="neon" onclick="setTheme('neon')">
-      <span>ダーク＆ネオン</span>
-      <span class="theme-swatch" style="background:linear-gradient(90deg,#0b0f24,#00f5d4);"></span>
-    </button>
-    <button type="button" class="theme-btn" data-theme-choice="pastel" onclick="setTheme('pastel')">
-      <span>パステル</span>
-      <span class="theme-swatch" style="background:linear-gradient(90deg,#d8d4f2,#d6ece8);"></span>
-    </button>
-    <button type="button" class="theme-btn" data-theme-choice="gold" onclick="setTheme('gold')">
-      <span>ゴールド</span>
-      <span class="theme-swatch" style="background:linear-gradient(90deg,#141726,#f5c451);"></span>
-    </button>
-  </div>
-</aside>
-
-<script>
-  const THEME_KEY = "yoyo_gatya_color_theme";
-  const VALID_THEMES = ["royal", "candy", "neon", "pastel", "gold"];
-
-  function toggleDrawer(open) {
-    const backdrop = document.getElementById("drawerBackdrop");
-    const panel = document.getElementById("drawerPanel");
-    if (!backdrop || !panel) return;
-    if (open) {
-      backdrop.classList.add("open");
-      panel.classList.add("open");
-    } else {
-      backdrop.classList.remove("open");
-      panel.classList.remove("open");
-    }
-  }
-
-  function refreshThemeButtons(activeTheme) {
-    document.querySelectorAll("[data-theme-choice]").forEach((btn) => {
-      btn.classList.toggle("active", btn.getAttribute("data-theme-choice") === activeTheme);
-    });
-  }
-
-  function setTheme(themeName) {
-    const chosen = VALID_THEMES.includes(themeName) ? themeName : "royal";
-    document.body.setAttribute("data-theme", chosen);
-    try {
-      localStorage.setItem(THEME_KEY, chosen);
-    } catch (e) {}
-    refreshThemeButtons(chosen);
-  }
-
-  (function initThemeOnLoad() {
-    let saved = "royal";
-    try {
-      saved = localStorage.getItem(THEME_KEY) || "royal";
-    } catch (e) {}
-    setTheme(saved);
-  })();
-</script>
-"""
-
-INDEX_TEMPLATE = (
-    BASE_STYLE
-    + """
+def render_shell(user, page_title, content_html, active_bottom="", extra_script=""):
+    st = get_app_settings()
+    unread_count = len(session.get("unread_notices", [1]))
+    return render_template_string(
+        """
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{{ page_title }}</title>
+  """ + COMMON_CSS + """
+</head>
 <body>
-  <div class="app-shell">
-    <div class="top-bar">
-      <button type="button" class="hamburger-btn" aria-label="メニューを開く" onclick="toggleDrawer(true)">&#9776;</button>
-      <div class="status-pills">
-        <div class="status-pill" id="ticketsPill">チケット : {{ user.tickets if user else 0 }}</div>
-        <div class="status-pill" id="pointsPill">ポイント : {{ user.points if user else 0 }}p</div>
-      </div>
-    </div>
-
-    {% if message %}
-    <div class="flash-msg">{{ message }}</div>
+  <div id="customBgLayer"></div>
+  <div id="loadingOverlay">
+    {% if gif_url %}
+    <img src="{{ gif_url }}" alt="ローディング" style="max-width:200px;max-height:200px;border-radius:16px;" />
     {% endif %}
-
-    <h1 class="ranking-heading">今月の累計ポイントランキング</h1>
-    {% for item in ranking %}
-    <div class="ranking-row">
-      <div class="rank-star">{{ loop.index }}位</div>
-      <div class="rank-bar">
-        <span class="rank-name">{{ item.username }}</span>
-        <span>{{ item.points }}p</span>
-      </div>
-    </div>
-    {% endfor %}
-
-    <div class="main-stage">
-      <div class="left-tabs" id="pickupTabs">
-        {% for s in slides %}
-        <button
-          type="button"
-          class="pickup-tab-btn {% if loop.index0 == 0 %}active{% endif %}"
-          data-slide-tab="{{ loop.index0 }}"
-          onclick="goToSlide({{ loop.index0 }})"
-        >{{ s.tab_label }}</button>
-        {% endfor %}
-      </div>
-
-      <div class="slider-box">
-        <div class="pickup-badge" id="pickupPeriodBadge">
-          ピックアップ期間<br>{{ slides[0].period if slides else '表示' }}
-        </div>
-
-        <button type="button" class="arrow-btn arrow-prev" aria-label="前の画像" onclick="prevSlide()">&#10094;</button>
-        <button type="button" class="arrow-btn arrow-next" aria-label="次の画像" onclick="nextSlide()">&#10095;</button>
-
-        <div class="slider-track" id="sliderTrack">
-          {% for s in slides %}
-          <div class="slide-item">
-            <img
-              src="{{ s.image_url }}"
-              alt="{{ s.caption }}"
-              onerror="this.style.display='none'; this.nextElementSibling.style.display='block';"
-            />
-            <div class="slide-placeholder" style="display:none;">
-              ピックアップガチャの画像<br><span style="font-size:14px;opacity:0.85;">{{ s.caption }} ({{ s.period }})</span>
-            </div>
-          </div>
-          {% endfor %}
-        </div>
-
-        <div class="slider-dots" id="sliderDots">
-          {% for s in slides %}
-          <button
-            type="button"
-            class="dot-btn {% if loop.index0 == 0 %}active{% endif %}"
-            aria-label="スライド{{ loop.index }}"
-            onclick="goToSlide({{ loop.index0 }})"
-          ></button>
-          {% endfor %}
-        </div>
-      </div>
-    </div>
-
-    <div class="spin-actions">
-      <button type="button" class="spin-btn" onclick="spinGacha(1)">1回まわす<br>100p</button>
-      <button type="button" class="spin-btn" onclick="spinGacha(11)">11回まわす<br>1000p</button>
-    </div>
-
-    <div class="result-box" id="resultBox" style="display:none;">
-      <div id="resultTitle" style="font-size:16px;font-weight:800;"></div>
-      <div class="result-list" id="resultList"></div>
-    </div>
+    <div style="font-size:26px;font-weight:900;letter-spacing:0.08em;">LOWDING...</div>
   </div>
 
-  <nav class="bottom-nav" aria-label="下部ナビゲーション">
-    <a class="nav-item" href="{{ url_for('ticket_page') }}" aria-label="チケット">&#127915;</a>
-    <a class="nav-item" href="{{ url_for('collection_page') }}" aria-label="図鑑">&#128214;</a>
-    <a class="nav-item" href="{{ url_for('index') }}" aria-label="ホーム">&#8962;</a>
+  <div id="sideBackdrop" class="side-backdrop" onclick="closeSideMenu()"></div>
+  <aside id="sideMenu" class="side-menu">
+    <button type="button" class="side-close" onclick="closeSideMenu()">×</button>
+    <button type="button" class="side-item-btn" onclick="openSubPanel('customize')">画面のカスタマイズ</button>
+    <a class="side-item-btn" href="{{ url_for('contact_page') }}">お問い合わせ</a>
+    <a class="side-item-btn" href="{{ url_for('question_page') }}">質問箱</a>
+    <a class="side-item-btn" href="{{ url_for('notices_page') }}" onclick="clearNoticeBadge()">
+      <span>お知らせ</span>
+      <span id="menuRedDot" class="red-dot" style="{{ '' if unread_count > 0 else 'display:none;' }}"></span>
+    </a>
+
+    <div id="panel-customize" class="sub-panel">
+      <div style="font-size:15px;font-weight:900;margin-bottom:8px;">カラーテンプレート</div>
+      <div style="display:grid;gap:6px;margin-bottom:14px;">
+        <button type="button" class="side-item-btn" style="padding:10px;font-size:14px;" onclick="setTheme('royal')">ロイヤルブルー</button>
+        <button type="button" class="side-item-btn" style="padding:10px;font-size:14px;" onclick="setTheme('candy')">ポップ＆キャンディ</button>
+        <button type="button" class="side-item-btn" style="padding:10px;font-size:14px;" onclick="setTheme('neon')">ダーク＆ネオン</button>
+        <button type="button" class="side-item-btn" style="padding:10px;font-size:14px;" onclick="setTheme('pastel')">パステル</button>
+        <button type="button" class="side-item-btn" style="padding:10px;font-size:14px;" onclick="setTheme('gold')">ゴールド</button>
+      </div>
+      <div style="font-size:14px;font-weight:900;margin-bottom:6px;">画面に設定する画像（一番下）</div>
+      <input type="file" id="bgFileInput" accept="image/*" style="width:100%;font-size:13px;margin-bottom:8px;" onchange="applyCustomBg(this)" />
+      <button type="button" class="side-item-btn" style="padding:8px;font-size:13px;" onclick="clearCustomBg()">背景画像をリセット</button>
+    </div>
+
+    <div style="margin-top:16px;padding-top:12px;border-top:1px solid #cbd5e1;font-size:13px;">
+      <a href="{{ url_for('admin_dashboard') }}" style="color:#1d4ed8;font-weight:800;text-decoration:none;">管理者画面へ</a>
+    </div>
+  </aside>
+
+  <div class="page-wrap">
+    <div class="header-row">
+      <div class="arrow-banner">{{ page_title }}</div>
+      <div class="stat-stack">
+        <div class="stat-pill" id="uiPoints">所持ポイント数: {{ user.points if user else 0 }}p</div>
+        <div class="stat-pill" id="uiTickets">所持チケット数: {{ user.tickets if user else 0 }}枚</div>
+      </div>
+    </div>
+
+    <div class="menu-trigger-wrap">
+      <button type="button" class="hamburger-lines" aria-label="メニュー" onclick="openSideMenu()">
+        <span></span><span></span><span></span>
+      </button>
+      <span id="topBellBadge" class="bell-badge {{ 'show' if unread_count > 0 else '' }}">🔔 新着</span>
+    </div>
+
+    """ + content_html + """
+  </div>
+
+  <nav class="bottom-bar">
+    <a class="bottom-btn {{ 'active-tab' if active_bottom == 'ticket' else '' }}" href="{{ url_for('ticket_page') }}">チケット交換</a>
+    <a class="bottom-btn {{ 'active-tab' if active_bottom == 'book' else '' }}" href="{{ url_for('book_page') }}">図鑑</a>
+    <a class="bottom-btn {{ 'active-tab' if active_bottom == 'home' else '' }}" href="{{ url_for('home_page') }}">ホーム</a>
   </nav>
-"""
-    + THEME_DRAWER_AND_SCRIPT
-    + """
+
   <script>
-    const SLIDES_DATA = {{ slides | tojson }};
-    let currentSlide = 0;
+    const THEME_KEY = "yoyo_theme_v2";
+    const BG_KEY = "yoyo_custom_bg_v2";
 
-    function updateSliderUI() {
-      if (!SLIDES_DATA || SLIDES_DATA.length === 0) return;
-      const total = SLIDES_DATA.length;
-      currentSlide = ((currentSlide % total) + total) % total;
-
-      const track = document.getElementById("sliderTrack");
-      if (track) {
-        track.style.transform = `translateX(-${currentSlide * 100}%)`;
-      }
-
-      const badge = document.getElementById("pickupPeriodBadge");
-      if (badge) {
-        badge.innerHTML = `ピックアップ期間<br>${SLIDES_DATA[currentSlide].period}`;
-      }
-
-      document.querySelectorAll("[data-slide-tab]").forEach((btn, idx) => {
-        btn.classList.toggle("active", idx === currentSlide);
-      });
-
-      const dots = document.querySelectorAll("#sliderDots .dot-btn");
-      dots.forEach((dot, idx) => {
-        dot.classList.toggle("active", idx === currentSlide);
-      });
+    function setTheme(name) {
+      document.body.setAttribute("data-theme", name);
+      try { localStorage.setItem(THEME_KEY, name); } catch (e) {}
     }
 
-    function goToSlide(idx) {
-      currentSlide = idx;
-      updateSliderUI();
+    function applyCustomBg(input) {
+      const file = input.files && input.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = function(ev) {
+        const dataUrl = ev.target.result;
+        const layer = document.getElementById("customBgLayer");
+        layer.style.backgroundImage = `url(${dataUrl})`;
+        layer.style.display = "block";
+        try { localStorage.setItem(BG_KEY, dataUrl); } catch (e) {}
+      };
+      reader.readAsDataURL(file);
     }
 
-    function prevSlide() {
-      currentSlide -= 1;
-      updateSliderUI();
+    function clearCustomBg() {
+      const layer = document.getElementById("customBgLayer");
+      layer.style.display = "none";
+      layer.style.backgroundImage = "";
+      try { localStorage.removeItem(BG_KEY); } catch (e) {}
     }
 
-    function nextSlide() {
-      currentSlide += 1;
-      updateSliderUI();
+    function openSideMenu() {
+      document.getElementById("sideBackdrop").classList.add("open");
+      document.getElementById("sideMenu").classList.add("open");
     }
 
-    async function spinGacha(count) {
-      const box = document.getElementById("resultBox");
-      const title = document.getElementById("resultTitle");
-      const list = document.getElementById("resultList");
+    function closeSideMenu() {
+      document.getElementById("sideBackdrop").classList.remove("open");
+      document.getElementById("sideMenu").classList.remove("open");
+    }
 
+    function openSubPanel(id) {
+      document.querySelectorAll(".sub-panel").forEach(p => p.classList.remove("open"));
+      const el = document.getElementById("panel-" + id);
+      if (el) el.classList.add("open");
+    }
+
+    function clearNoticeBadge() {
+      const bell = document.getElementById("topBellBadge");
+      const dot = document.getElementById("menuRedDot");
+      if (bell) bell.classList.remove("show");
+      if (dot) dot.style.display = "none";
+    }
+
+    (function initAppearance() {
       try {
-        const res = await fetch("/api/spin", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ count: count, pickup_id: SLIDES_DATA[currentSlide]?.id || 1 }),
-        });
-        const data = await res.json();
-        box.style.display = "block";
-        if (!res.ok) {
-          title.textContent = data.error || "ガチャを引けませんでした";
-          list.innerHTML = "";
-          return;
+        const savedTheme = localStorage.getItem(THEME_KEY) || "royal";
+        setTheme(savedTheme);
+        const savedBg = localStorage.getItem(BG_KEY);
+        if (savedBg) {
+          const layer = document.getElementById("customBgLayer");
+          layer.style.backgroundImage = `url(${savedBg})`;
+          layer.style.display = "block";
         }
-
-        document.getElementById("pointsPill").textContent = `ポイント : ${data.points}p`;
-        document.getElementById("ticketsPill").textContent = `チケット : ${data.tickets}`;
-
-        title.textContent = `${SLIDES_DATA[currentSlide]?.tab_label || "ピックアップ"} ${count}回結果`;
-        list.innerHTML = (data.results || [])
-          .map((item) => `<div class="result-chip">[${item.rarity}] ${item.name}</div>`)
-          .join("");
-      } catch (err) {
-        box.style.display = "block";
-        title.textContent = "通信エラーが発生しました";
-        list.innerHTML = "";
-      }
-    }
-
-    updateSliderUI();
+      } catch (e) {}
+      setTimeout(() => {
+        const ov = document.getElementById("loadingOverlay");
+        if (ov) ov.classList.add("hidden");
+      }, 350);
+    })();
   </script>
+  """ + extra_script + """
 </body>
 </html>
-"""
-)
-
-SUBPAGE_TEMPLATE = (
-    BASE_STYLE
-    + """
-<body>
-  <div class="app-shell">
-    <div class="top-bar">
-      <button type="button" class="hamburger-btn" aria-label="メニューを開く" onclick="toggleDrawer(true)">&#9776;</button>
-      <div class="status-pills">
-        <div class="status-pill">チケット : {{ user.tickets if user else 0 }}</div>
-        <div class="status-pill">ポイント : {{ user.points if user else 0 }}p</div>
-      </div>
-    </div>
-
-    <div class="panel-card">
-      <h2 style="margin:0 0 12px;font-size:19px;">{{ page_title }}</h2>
-      {% if message %}
-      <div class="flash-msg">{{ message }}</div>
-      {% endif %}
-      {{ body_html | safe }}
-    </div>
-  </div>
-
-  <nav class="bottom-nav" aria-label="下部ナビゲーション">
-    <a class="nav-item" href="{{ url_for('ticket_page') }}" aria-label="チケット">&#127915;</a>
-    <a class="nav-item" href="{{ url_for('collection_page') }}" aria-label="図鑑">&#128214;</a>
-    <a class="nav-item" href="{{ url_for('index') }}" aria-label="ホーム">&#8962;</a>
-  </nav>
-"""
-    + THEME_DRAWER_AND_SCRIPT
-    + """
-</body>
-</html>
-"""
-)
+""",
+        user=user,
+        page_title=page_title,
+        active_bottom=active_bottom,
+        gif_url=st.get("loading_gif_url", ""),
+        unread_count=unread_count,
+    )
 
 
 @app.route("/")
 def index():
     user = get_current_user()
     if not user:
-        return redirect(url_for("login"))
-    ranking = get_ranking()
-    msg = request.args.get("msg", "")
-    return render_template_string(
-        INDEX_TEMPLATE,
-        user=user,
-        ranking=ranking,
-        slides=PICKUP_SLIDES,
-        message=msg,
-    )
+        return redirect(url_for("setup_user"))
+    slides = get_slides()
+    content = """
+    <div class="gacha-stage">
+      <div class="slant-tabs">
+        <button type="button" class="slant-tab active" id="tab0" onclick="selectSlide(0)">ピックアップ1<br>画像</button>
+        <button type="button" class="slant-tab alt" id="tab1" onclick="selectSlide(1)">ピックアップ2<br>画像</button>
+      </div>
+      <div class="pickup-card">
+        <div class="period-ribbon" id="periodBadge">ピックアップ期間<br>表示</div>
+        <button type="button" onclick="prevSlide()" style="position:absolute;left:8px;top:50%;transform:translateY(-50%);background:rgba(255,255,255,0.7);border:none;border-radius:999px;width:36px;height:36px;font-weight:900;cursor:pointer;">‹</button>
+        <div id="slideDisplay" style="font-size:20px;font-weight:900;">ガチャの内容画像</div>
+        <button type="button" onclick="nextSlide()" style="position:absolute;right:8px;top:50%;transform:translateY(-50%);background:rgba(255,255,255,0.7);border:none;border-radius:999px;width:36px;height:36px;font-weight:900;cursor:pointer;">›</button>
+      </div>
+    </div>
+
+    <div class="spin-row">
+      <button type="button" class="spin-pill" onclick="runSpin(1)">1回まわす<br>100p</button>
+      <button type="button" class="spin-pill" onclick="runSpin(11)">11回まわす<br>1000p</button>
+    </div>
+
+    <div id="spinResultCard" class="blue-frame" style="display:none;margin-top:18px;">
+      <div id="spinResultTitle" style="font-size:17px;font-weight:900;margin-bottom:8px;"></div>
+      <div id="spinResultList" style="display:flex;flex-wrap:wrap;gap:8px;"></div>
+    </div>
+    """
+    extra_js = """
+    <script>
+      const SLIDES = """ + str(slides).replace("'", '"') + """;
+      let slideIdx = 0;
+
+      function renderSlide() {
+        if (!SLIDES.length) return;
+        slideIdx = ((slideIdx % SLIDES.length) + SLIDES.length) % SLIDES.length;
+        const cur = SLIDES[slideIdx];
+        document.getElementById("periodBadge").innerHTML = "ピックアップ期間<br>" + cur.period;
+        document.getElementById("slideDisplay").innerHTML = cur.caption + "<br><span style='font-size:14px;color:#334155;'>(" + cur.period + ")</span>";
+        document.getElementById("tab0").classList.toggle("active", slideIdx === 0);
+        document.getElementById("tab1").classList.toggle("active", slideIdx === 1);
+      }
+
+      function selectSlide(i) { slideIdx = i; renderSlide(); }
+      function prevSlide() { slideIdx -= 1; renderSlide(); }
+      function nextSlide() { slideIdx += 1; renderSlide(); }
+
+      async function runSpin(cnt) {
+        const res = await fetch("/api/spin", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({count: cnt})
+        });
+        const data = await res.json();
+        const card = document.getElementById("spinResultCard");
+        card.style.display = "block";
+        if (!res.ok) {
+          document.getElementById("spinResultTitle").textContent = data.error || "エラーが発生しました";
+          document.getElementById("spinResultList").innerHTML = "";
+          return;
+        }
+        document.getElementById("uiPoints").textContent = "所持ポイント数: " + data.points + "p";
+        document.getElementById("uiTickets").textContent = "所持チケット数: " + data.tickets + "枚";
+        document.getElementById("spinResultTitle").textContent = cnt + "連 結果";
+        document.getElementById("spinResultList").innerHTML = (data.results || [])
+          .map(r => `<span style="background:#ffffff;color:#090d16;padding:6px 10px;border-radius:8px;font-weight:800;font-size:13px;">[${r.rarity}] ${r.name}</span>`)
+          .join("");
+      }
+
+      renderSlide();
+    </script>
+    """
+    return render_shell(user, "汀のガチャ部屋", content, active_bottom="", extra_script=extra_js)
 
 
-@app.route("/login", methods=["GET", "POST"])
-def login():
-    user = get_current_user()
+@app.route("/setup", methods=["GET", "POST"])
+def setup_user():
     msg = ""
     if request.method == "POST":
         username = (request.form.get("username") or "").strip()
-        if username:
-            session["user"] = username
-            existing = sb_get("users", {"username": f"eq.{username}", "select": "*"})
-            if not existing and sb_configured():
-                sb_post(
-                    "users",
-                    {
-                        "username": username,
-                        "points": 1000,
-                        "tickets": 1,
-                        "monthly_points": 1000,
-                        "collection": [],
-                    },
-                )
-            return redirect(url_for("index"))
-        msg = "ユーザー名を入力してください。"
+        password = (request.form.get("password") or "").strip()
+        login_code = (request.form.get("login_code") or "").strip()
 
-    body_html = """
-    <form method="post">
-      <label style="display:block;font-size:15px;font-weight:800;margin-bottom:8px;">ユーザー名</label>
-      <input type="text" name="username" class="field-input" placeholder="例: yoyo_fan" required />
-      <button type="submit" class="primary-btn">ログインしてはじめる</button>
+        if not username or not password:
+            msg = "ユーザー名とパスワードを入力してください。"
+        else:
+            code_row = lookup_login_code(login_code)
+            linked_points = int(code_row.get("points", 0)) if code_row else 0
+            linked_tickets = int(code_row.get("tickets", 0)) if code_row else 0
+
+            user_obj = {
+                "username": username,
+                "pw_hash": hash_pw(password),
+                "login_code": login_code,
+                "points": linked_points,
+                "tickets": linked_tickets,
+                "total_points": linked_points,
+                "icon_url": "",
+                "collection": [],
+                "history": [],
+            }
+            session.permanent = True
+            session["user"] = username
+            session["pw_plain_hint"] = password
+            session["login_code"] = login_code
+            session["fb_points"] = linked_points
+            session["fb_tickets"] = linked_tickets
+            session["fb_total_points"] = linked_points
+
+            if sb_configured():
+                existing = sb_get("users", {"username": f"eq.{username}", "select": "*"})
+                if existing:
+                    sb_patch(
+                        "users",
+                        "username",
+                        username,
+                        {
+                            "points": int(existing[0].get("points", 0)) + linked_points,
+                            "tickets": int(existing[0].get("tickets", 0)) + linked_tickets,
+                        },
+                    )
+                else:
+                    sb_post(
+                        "users",
+                        {
+                            "username": username,
+                            "points": linked_points,
+                            "tickets": linked_tickets,
+                            "monthly_points": linked_points,
+                            "collection": [],
+                        },
+                    )
+            return redirect(url_for("index"))
+
+    form_html = f"""
+    <div style="text-align:center;font-weight:900;font-size:20px;margin-bottom:6px;text-shadow:0 2px 6px rgba(0,0,0,0.35);">
+      汀のガチャ部屋へようこそ
+    </div>
+    <div style="text-align:center;font-weight:800;font-size:15px;line-height:1.5;margin-bottom:14px;text-shadow:0 2px 6px rgba(0,0,0,0.35);">
+      1度ログインすると2度目からログインの<br>必要はありません！
+    </div>
+    {"<div style='background:#fef08a;color:#090d16;padding:10px;border-radius:10px;font-weight:800;margin-bottom:12px;'>" + msg + "</div>" if msg else ""}
+    <form method="post" class="blue-frame">
+      <div style="font-size:20px;font-weight:900;margin-bottom:6px;">ユーザー名</div>
+      <input type="text" name="username" class="input-box" placeholder="好きな名前を入力してください！" required />
+
+      <div style="font-size:20px;font-weight:900;margin-bottom:6px;">パスワード</div>
+      <input type="password" name="password" class="input-box" placeholder="好きなパスワードを入力してください！" required />
+
+      <div style="font-size:18px;font-weight:900;line-height:1.25;margin-bottom:4px;">汀からのログインコード</div>
+      <div style="font-size:12px;font-weight:800;line-height:1.4;margin-bottom:8px;">
+        これがないとポイントの反映ができません。<br>わからない人は汀にきいてね！
+      </div>
+      <input type="text" name="login_code" class="input-box" placeholder="ログインコードを入力してください！" />
+
+      <div style="text-align:center;font-size:12px;font-weight:800;margin-top:8px;">↓よくわからないときはこちらから↓</div>
+      <a href="{url_for("contact_page")}" style="display:block;width:70%;margin:6px auto 0;background:#ffffff;color:#2563eb;text-align:center;padding:10px;border-radius:12px;font-weight:900;text-decoration:none;">
+        お問い合わせ
+      </a>
+
+      <button type="submit" style="width:100%;margin-top:16px;background:#93c5fd;color:#090d16;border:none;border-radius:12px;padding:12px;font-size:16px;font-weight:900;cursor:pointer;">
+        登録してはじめる
+      </button>
     </form>
     """
-    return render_template_string(
-        SUBPAGE_TEMPLATE,
-        user=user,
-        page_title="ログイン",
-        message=msg,
-        body_html=body_html,
-    )
-
-
-@app.route("/logout")
-def logout():
-    session.pop("user", None)
-    return redirect(url_for("login"))
+    return render_shell(None, "ユーザー設定画面", form_html)
 
 
 @app.route("/api/spin", methods=["POST"])
 def api_spin():
     user = get_current_user()
     if not user:
-        return jsonify({"error": "ログインしてください"}), 401
-
+        return jsonify({"error": "先にユーザー設定を完了してください"}), 401
     payload = request.get_json(silent=True) or {}
-    count = int(payload.get("count", 1) or 1)
-    if count not in (1, 11):
+    cnt = int(payload.get("count", 1) or 1)
+    if cnt not in (1, 11):
         return jsonify({"error": "1回または11回を指定してください"}), 400
 
-    cost = 100 if count == 1 else 1000
-    current_points = int(user.get("points", 0) or 0)
-    current_tickets = int(user.get("tickets", 0) or 0)
-    current_monthly = int(user.get("monthly_points", current_points) or 0)
-    collection = list(user.get("collection") or [])
-
-    if current_points < cost:
-        return jsonify({"error": f"ポイントが足りません（必要: {cost}p / 所持: {current_points}p）"}), 400
+    cost = 100 if cnt == 1 else 1000
+    pts = int(user.get("points", 0) or 0)
+    if pts < cost:
+        return jsonify({"error": f"ポイントが足りません（必要: {cost}p / 所持: {pts}p）"}), 400
 
     prizes = get_prizes()
-    results = [draw_once(prizes) for _ in range(count)]
-    new_points = current_points - cost
-    new_monthly = max(current_monthly, new_points)
-    for item in results:
-        collection.append(item["name"])
+    results = [draw_once(prizes) for _ in range(cnt)]
+    earned_tickets = sum(1 for r in results if r.get("tier") == "miss")
 
-    update_user_state(
-        user["username"],
-        new_points,
-        current_tickets,
-        new_monthly,
-        collection,
-    )
+    user["points"] = pts - cost
+    user["tickets"] = int(user.get("tickets", 0) or 0) + earned_tickets
+    user["total_points"] = max(int(user.get("total_points", 0) or 0), pts)
+    col = list(user.get("collection") or [])
+    hist = list(user.get("history") or [])
+    now_str = datetime.now().strftime("%Y年%m月%d日 %H:%M")
+
+    for r in results:
+        col.append(r["name"])
+        hist.insert(0, {"name": r["name"], "rarity": r["rarity"], "date": now_str})
+
+    user["collection"] = col
+    user["history"] = hist[:50]
+    save_user_data(user)
 
     return jsonify(
         {
-            "points": new_points,
-            "tickets": current_tickets,
+            "points": user["points"],
+            "tickets": user["tickets"],
             "results": results,
         }
     )
+
+
+@app.route("/home", methods=["GET", "POST"])
+def home_page():
+    user = get_current_user()
+    if not user:
+        return redirect(url_for("setup_user"))
+
+    msg = ""
+    if request.method == "POST":
+        new_name = (request.form.get("username") or "").strip()
+        new_pw = (request.form.get("password") or "").strip()
+        new_icon = (request.form.get("icon_url") or "").strip()
+        if new_name:
+            user["username"] = new_name
+            session["user"] = new_name
+        if new_pw:
+            user["pw_hash"] = hash_pw(new_pw)
+            session["pw_plain_hint"] = new_pw
+        if new_icon:
+            user["icon_url"] = new_icon
+            session["icon_url"] = new_icon
+        save_user_data(user)
+        user = get_current_user()
+        msg = "ユーザー情報を更新しました（ポイント紐づけは維持されています）。"
+
+    html = f"""
+    {"<div style='background:#fef08a;color:#090d16;padding:10px;border-radius:10px;font-weight:800;margin-bottom:12px;'>" + msg + "</div>" if msg else ""}
+    <div class="blue-frame">
+      <div style="text-align:center;margin-bottom:12px;">
+        <div style="width:96px;height:96px;border-radius:999px;background:#cbd5e1;color:#090d16;margin:0 auto 10px;display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:800;overflow:hidden;">
+          {f"<img src='{user.get('icon_url')}' style='width:100%;height:100%;object-fit:cover;' />" if user.get("icon_url") else "アイコン"}
+        </div>
+        <div style="font-size:20px;font-weight:900;">{user.get("username")}</div>
+        <div style="font-size:15px;font-weight:800;margin-top:4px;">
+          累計所持ポイント: {user.get("total_points", 0)}p
+        </div>
+        <div style="font-size:12px;font-weight:700;opacity:0.8;margin-top:2px;">
+          ログインコード: {user.get("login_code") or "未設定"}
+        </div>
+      </div>
+
+      <form method="post">
+        <div style="font-size:14px;font-weight:900;margin-bottom:4px;">ユーザー名</div>
+        <input type="text" name="username" class="input-box" value="{user.get("username", "")}" />
+
+        <div style="font-size:14px;font-weight:900;margin-bottom:4px;">パスワード</div>
+        <input type="text" name="password" class="input-box" value="{session.get("pw_plain_hint", "")}" />
+
+        <div style="font-size:14px;font-weight:900;margin-bottom:4px;">アイコン画像URL</div>
+        <input type="text" name="icon_url" class="input-box" value="{user.get("icon_url", "")}" placeholder="https://..." />
+
+        <button type="submit" style="width:100%;background:#1d4ed8;color:#ffffff;border:none;border-radius:12px;padding:12px;font-size:15px;font-weight:900;cursor:pointer;">
+          変更を保存する
+        </button>
+      </form>
+    </div>
+    """
+    return render_shell(user, "ホーム", html, active_bottom="home")
+
+
+@app.route("/book")
+def book_page():
+    user = get_current_user()
+    if not user:
+        return redirect(url_for("setup_user"))
+    hist = list(user.get("history") or [])
+    col = list(user.get("collection") or [])
+
+    hist_rows = "".join(
+        [f"<div style='font-size:13px;font-weight:800;padding:4px 0;border-bottom:1px solid rgba(0,0,0,0.08);'>{h['date']} : [{h['rarity']}] {h['name']}</div>" for h in hist]
+    ) or "<div style='font-size:13px;opacity:0.75;'>まだガチャ履歴はありません。</div>"
+
+    cards_html = "".join(
+        [
+            f"""
+            <div style="background:#cbd5e1;border-radius:12px;padding:12px;text-align:center;">
+              <div style="height:110px;display:flex;align-items:center;justify-content:center;font-weight:900;font-size:14px;">{name}</div>
+              <div style="font-size:12px;font-weight:800;margin-top:6px;">獲得済み</div>
+            </div>
+            """
+            for name in col
+        ]
+    ) or "<div style='grid-column:span 2;text-align:center;font-size:14px;font-weight:800;padding:16px;'>まだ獲得アイテムはありません。</div>"
+
+    html = f"""
+    <div style="text-align:center;font-size:22px;font-weight:900;margin-bottom:10px;text-shadow:0 2px 6px rgba(0,0,0,0.35);">ガチャ履歴</div>
+    <div style="background:#ffffff;color:#090d16;border-radius:20px;padding:14px;max-height:140px;overflow-y:auto;margin-bottom:14px;box-shadow:0 3px 8px rgba(0,0,0,0.2);">
+      {hist_rows}
+    </div>
+    <div style="height:2px;background:#ffffff;margin:12px 0 16px;"></div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;color:#090d16;">
+      {cards_html}
+    </div>
+    """
+    return render_shell(user, "図鑑", html, active_bottom="book")
 
 
 @app.route("/tickets", methods=["GET", "POST"])
 def ticket_page():
     user = get_current_user()
     if not user:
-        return redirect(url_for("login"))
-
+        return redirect(url_for("setup_user"))
     msg = ""
+    chat_popup = False
     if request.method == "POST":
-        tickets = int(user.get("tickets", 0) or 0)
-        points = int(user.get("points", 0) or 0)
-        monthly = int(user.get("monthly_points", points) or 0)
-        collection = list(user.get("collection") or [])
-        if tickets > 0:
-            prize = draw_once(get_prizes())
-            collection.append(prize["name"])
-            update_user_state(user["username"], points, tickets - 1, monthly, collection)
+        item_id = int(request.form.get("item_id", 0) or 0)
+        target = next((x for x in DEFAULT_TICKET_ITEMS if x["id"] == item_id), None)
+        cur_tix = int(user.get("tickets", 0) or 0)
+        if target and cur_tix >= target["cost"]:
+            user["tickets"] = cur_tix - target["cost"]
+            col = list(user.get("collection") or [])
+            col.append(target["title"])
+            user["collection"] = col
+            save_user_data(user)
             user = get_current_user()
-            msg = f"チケットで「[{prize['rarity']}] {prize['name']}」を獲得しました！"
+            msg = f"「{target['title']}」を交換しました！"
+            if target.get("need_chat"):
+                chat_popup = True
         else:
-            msg = "チケットがありません。"
+            msg = "チケットが足りません。"
 
-    body_html = f"""
-    <p style="font-size:15px;margin:0 0 14px;">所持チケット: <strong>{user.get("tickets", 0)}枚</strong></p>
-    <form method="post">
-      <button type="submit" class="primary-btn">チケットを1枚使う</button>
+    popup_html = ""
+    if chat_popup:
+        popup_html = """
+        <div style="background:#fef08a;color:#090d16;border:2px solid #090d16;border-radius:14px;padding:14px;margin-bottom:14px;font-weight:900;">
+          管理者とのチャットが必須の景品です！<br>
+          <a href="/contact" style="display:inline-block;margin-top:8px;background:#2563eb;color:#ffffff;padding:8px 14px;border-radius:10px;text-decoration:none;">管理者チャットを開く</a>
+        </div>
+        """
+
+    cards = "".join(
+        [
+            f"""
+            <form method="post" style="display:grid;grid-template-columns:110px 1fr;gap:12px;align-items:center;margin-bottom:18px;">
+              <input type="hidden" name="item_id" value="{it['id']}" />
+              <div style="width:110px;height:110px;background:#cbd5e1;color:#090d16;border-radius:8px;display:flex;align-items:center;justify-content:center;font-weight:900;">画像</div>
+              <div>
+                <div style="font-size:20px;font-weight:900;">{it['title']}</div>
+                <div style="font-size:13px;font-weight:800;margin:4px 0 10px;">{it['desc']}</div>
+                <button type="submit" style="background:#c9defc;color:#090d16;border:none;border-radius:999px;padding:10px 18px;font-weight:900;box-shadow:3px 4px 0 #fde68a;cursor:pointer;">
+                  交換する！ {it['cost']}枚
+                </button>
+              </div>
+            </form>
+            """
+            for it in DEFAULT_TICKET_ITEMS
+        ]
+    )
+
+    html = (
+        f"{' <div style=\"background:#fef08a;color:#090d16;padding:10px;border-radius:10px;font-weight:800;margin-bottom:12px;\">' + msg + '</div>' if msg else ''}"
+        f"{popup_html}{cards}"
+    )
+    return render_shell(user, "チケット交換", html, active_bottom="ticket")
+
+
+@app.route("/contact", methods=["GET", "POST"])
+def contact_page():
+    user = get_current_user()
+    if request.method == "POST":
+        sender = (request.form.get("username") or "").strip()
+        body = (request.form.get("message") or "").strip()
+        logs = list(session.get("inquiries", []))
+        logs.append({"user": sender, "message": body, "time": datetime.now().strftime("%Y-%m-%d %H:%M")})
+        session["inquiries"] = logs
+
+        done_html = """
+        <div style="text-align:center;font-size:22px;font-weight:900;margin-bottom:12px;text-shadow:0 2px 6px rgba(0,0,0,0.35);">
+          お問い合わせ完了!
+        </div>
+        <div class="blue-frame" style="text-align:center;">
+          <div style="font-size:22px;font-weight:900;line-height:1.5;margin-bottom:12px;">
+            お問い合わせ<br>ありがとうございます!
+          </div>
+          <div style="font-size:18px;font-weight:900;line-height:1.45;">
+            返信をお待ちください...<br>
+            <span style="font-size:15px;">返信はお知らせに届きます</span>
+          </div>
+        </div>
+        """
+        return render_shell(user, "お問い合わせ", done_html)
+
+    default_name = user.get("username", "") if user else ""
+    form_html = f"""
+    <div style="text-align:center;font-weight:900;margin-bottom:12px;line-height:1.45;text-shadow:0 2px 6px rgba(0,0,0,0.35);">
+      <div style="font-size:19px;">汀へのお問い合わせはこちら</div>
+      <div style="font-size:13px;">
+        3日以内に返信をこころがけておりますが<br>
+        返信がない場合お手数ですが<br>
+        再度お送りするか<br>
+        直接汀までおねがいします。
+      </div>
+    </div>
+    <form method="post" class="blue-frame">
+      <div style="font-size:20px;font-weight:900;margin-bottom:6px;">ユーザー名</div>
+      <input type="text" name="username" class="input-box" value="{default_name}" placeholder="ユーザー名を入力してください。" required />
+
+      <div style="font-size:20px;font-weight:900;margin-bottom:6px;">お問い合わせ内容</div>
+      <textarea name="message" rows="6" class="input-box" placeholder="文字数制限なし" required></textarea>
+
+      <div style="text-align:center;font-size:11px;font-weight:800;line-height:1.4;margin-bottom:6px;">
+        汀が迷惑メッセージと判断した場合は返信いたしかねますので<br>ご了承ください
+      </div>
+      <div style="text-align:center;font-size:13px;font-weight:900;margin-bottom:10px;">
+        返信はお知らせに届きます
+      </div>
+      <button type="submit" style="display:block;width:65%;margin:0 auto;background:#c9defc;color:#090d16;border:none;border-radius:999px;padding:12px;font-size:16px;font-weight:900;box-shadow:3px 4px 0 #fde68a;cursor:pointer;">
+        送信
+      </button>
     </form>
     """
-    return render_template_string(
-        SUBPAGE_TEMPLATE,
-        user=user,
-        page_title="チケット交換・使用",
-        message=msg,
-        body_html=body_html,
-    )
+    return render_shell(user, "お問い合わせ", form_html)
 
 
-@app.route("/collection")
-def collection_page():
+@app.route("/question", methods=["GET", "POST"])
+def question_page():
     user = get_current_user()
-    if not user:
-        return redirect(url_for("login"))
+    msg = ""
+    if request.method == "POST":
+        q_text = (request.form.get("question") or "").strip()
+        reply_mode = request.form.get("reply_mode", "yes")
+        qs = list(session.get("questions", []))
+        qs.append({"q": q_text, "reply_mode": reply_mode})
+        session["questions"] = qs
+        msg = "質問を送りました！"
 
-    items = list(user.get("collection") or [])
-    if not items:
-        list_html = "<p style='font-size:15px;opacity:0.85;'>まだ獲得した景品はありません。ガチャを引いてみよう！</p>"
-    else:
-        chips = "".join([f"<span class='result-chip'>{name}</span>" for name in items])
-        list_html = f"<div class='result-list'>{chips}</div>"
+    html = f"""
+    {"<div style='background:#fef08a;color:#090d16;padding:10px;border-radius:10px;font-weight:800;margin-bottom:12px;'>" + msg + "</div>" if msg else ""}
+    <form method="post" class="blue-frame">
+      <div style="font-size:19px;font-weight:900;margin-bottom:8px;">質問内容</div>
+      <textarea name="question" rows="5" class="input-box" placeholder="質問を書いてね！" required></textarea>
 
-    return render_template_string(
-        SUBPAGE_TEMPLATE,
-        user=user,
-        page_title="獲得図鑑",
-        message="",
-        body_html=list_html,
+      <div style="font-size:15px;font-weight:900;margin-bottom:6px;">返信を個人宛に希望しますか？</div>
+      <select name="reply_mode" class="input-box">
+        <option value="yes">はい（お知らせに届きます）</option>
+        <option value="no">いいえ（配信や動画で公開します）</option>
+      </select>
+
+      <button type="submit" style="width:100%;background:#1d4ed8;color:#ffffff;border:none;border-radius:12px;padding:12px;font-size:16px;font-weight:900;cursor:pointer;">
+        質問を送信する
+      </button>
+    </form>
+    """
+    return render_shell(user, "質問箱", html)
+
+
+@app.route("/notices")
+def notices_page():
+    user = get_current_user()
+    session["unread_notices"] = []
+    cards = "".join(
+        [
+            f"""
+            <div style="background:#c9defc;color:#090d16;border-radius:16px;padding:18px;margin-bottom:18px;box-shadow:5px 7px 0 #4f77d4;">
+              <div style="text-align:center;font-size:21px;font-weight:900;">{n['title']}</div>
+              <div style="text-align:center;font-size:16px;font-weight:800;margin:4px 0 14px;">{n['date']}</div>
+              <div style="font-size:13px;font-weight:700;min-height:48px;">{n['body']}</div>
+              <div style="text-align:right;font-size:17px;font-weight:900;margin-top:8px;">続きを見る</div>
+            </div>
+            """
+            for n in DEFAULT_ANNOUNCEMENTS
+        ]
     )
+    return render_shell(user, "お知らせ", cards)
 
 
 @app.route("/admin/login", methods=["GET", "POST"])
@@ -1223,26 +1377,22 @@ def admin_login():
     user = get_current_user()
     msg = ""
     if request.method == "POST":
-        pw = request.form.get("password") or ""
-        if pw == ADMIN_PASS:
+        if (request.form.get("password") or "") == ADMIN_PASS:
             session["is_admin"] = True
             return redirect(url_for("admin_dashboard"))
         msg = "管理者パスワードが違います。"
 
-    body_html = """
-    <form method="post">
-      <label style="display:block;font-size:15px;font-weight:800;margin-bottom:8px;">管理者パスワード</label>
-      <input type="password" name="password" class="field-input" required />
-      <button type="submit" class="primary-btn">管理者ログイン</button>
+    html = f"""
+    {"<div style='background:#fef08a;color:#090d16;padding:10px;border-radius:10px;font-weight:800;margin-bottom:12px;'>" + msg + "</div>" if msg else ""}
+    <form method="post" class="blue-frame">
+      <div style="font-size:18px;font-weight:900;margin-bottom:8px;">管理者パスワード</div>
+      <input type="password" name="password" class="input-box" required />
+      <button type="submit" style="width:100%;background:#1d4ed8;color:#ffffff;border:none;border-radius:12px;padding:12px;font-size:16px;font-weight:900;cursor:pointer;">
+        ログイン
+      </button>
     </form>
     """
-    return render_template_string(
-        SUBPAGE_TEMPLATE,
-        user=user,
-        page_title="管理者ログイン",
-        message=msg,
-        body_html=body_html,
-    )
+    return render_shell(user, "管理者ログイン", html)
 
 
 @app.route("/admin", methods=["GET", "POST"])
@@ -1250,55 +1400,65 @@ def admin_login():
 def admin_dashboard():
     user = get_current_user()
     msg = ""
-    if request.method == "POST":
-        target_user = (request.form.get("target_user") or "").strip()
-        add_points = int(request.form.get("add_points") or 0)
-        add_tickets = int(request.form.get("add_tickets") or 0)
-        if target_user:
-            rows = sb_get("users", {"username": f"eq.{target_user}", "select": "*"})
-            if rows and len(rows) > 0:
-                u = rows[0]
-                new_pts = int(u.get("points", 0) or 0) + add_points
-                new_tix = int(u.get("tickets", 0) or 0) + add_tickets
-                new_mon = int(u.get("monthly_points", 0) or 0) + max(0, add_points)
-                sb_patch(
-                    "users",
-                    "username",
-                    target_user,
-                    {"points": new_pts, "tickets": new_tix, "monthly_points": new_mon},
-                )
-                msg = f"{target_user} のポイント（+{add_points}p）・チケット（+{add_tickets}枚）を更新しました。"
-            else:
-                sb_post(
-                    "users",
-                    {
-                        "username": target_user,
-                        "points": max(0, add_points),
-                        "tickets": max(0, add_tickets),
-                        "monthly_points": max(0, add_points),
-                        "collection": [],
-                    },
-                )
-                msg = f"新規ユーザー {target_user} を作成しました。"
+    st = get_app_settings()
 
-    body_html = """
-    <form method="post">
-      <label style="display:block;font-size:15px;font-weight:800;margin-bottom:6px;">対象ユーザー名</label>
-      <input type="text" name="target_user" class="field-input" required />
-      <label style="display:block;font-size:15px;font-weight:800;margin-bottom:6px;">追加ポイント</label>
-      <input type="number" name="add_points" class="field-input" value="1000" />
-      <label style="display:block;font-size:15px;font-weight:800;margin-bottom:6px;">追加チケット</label>
-      <input type="number" name="add_tickets" class="field-input" value="1" />
-      <button type="submit" class="primary-btn">反映する</button>
+    if request.method == "POST":
+        action = request.form.get("action", "")
+        if action == "grant_points":
+            target = (request.form.get("target_user") or "").strip()
+            pts = int(request.form.get("add_points") or 0)
+            tix = int(request.form.get("add_tickets") or 0)
+            if target:
+                rows = sb_get("users", {"username": f"eq.{target}", "select": "*"})
+                if rows:
+                    cur = rows[0]
+                    new_p = int(cur.get("points", 0) or 0) + pts
+                    new_t = int(cur.get("tickets", 0) or 0) + tix
+                    new_m = int(cur.get("monthly_points", 0) or 0) + max(0, pts)
+                    sb_patch("users", "username", target, {"points": new_p, "tickets": new_t, "monthly_points": new_m})
+                if user and user.get("username") == target:
+                    user["points"] = int(user.get("points", 0)) + pts
+                    user["tickets"] = int(user.get("tickets", 0)) + tix
+                    user["total_points"] = int(user.get("total_points", 0)) + max(0, pts)
+                    save_user_data(user)
+                msg = f"{target} に {pts}p / {tix}枚 を反映しました。"
+
+        elif action == "save_settings":
+            save_app_setting("loading_gif_url", (request.form.get("loading_gif_url") or "").strip())
+            save_app_setting("pickup1_period", (request.form.get("pickup1_period") or "").strip() or "12/13 〜 12/20")
+            save_app_setting("pickup2_period", (request.form.get("pickup2_period") or "").strip() or "12/21 〜 12/28")
+            st = get_app_settings()
+            msg = "ローディングGIFとピックアップ期間を保存しました。"
+
+    html = f"""
+    {"<div style='background:#fef08a;color:#090d16;padding:10px;border-radius:10px;font-weight:800;margin-bottom:12px;'>" + msg + "</div>" if msg else ""}
+
+    <form method="post" class="blue-frame" style="margin-bottom:16px;">
+      <input type="hidden" name="action" value="grant_points" />
+      <div style="font-size:18px;font-weight:900;margin-bottom:8px;">ユーザーポイント・チケット付与</div>
+      <input type="text" name="target_user" class="input-box" placeholder="対象ユーザー名" required />
+      <input type="number" name="add_points" class="input-box" value="1000" />
+      <input type="number" name="add_tickets" class="input-box" value="1" />
+      <button type="submit" style="width:100%;background:#1d4ed8;color:#ffffff;border:none;border-radius:12px;padding:12px;font-size:15px;font-weight:900;cursor:pointer;">
+        付与する
+      </button>
+    </form>
+
+    <form method="post" class="blue-frame">
+      <input type="hidden" name="action" value="save_settings" />
+      <div style="font-size:18px;font-weight:900;margin-bottom:8px;">ローディングGIF＆ピックアップ期間設定</div>
+      <div style="font-size:13px;font-weight:800;margin-bottom:4px;">ローディングGIF URL</div>
+      <input type="text" name="loading_gif_url" class="input-box" value="{st.get("loading_gif_url", "")}" placeholder="https://.../loading.gif" />
+      <div style="font-size:13px;font-weight:800;margin-bottom:4px;">ピックアップ1 期間</div>
+      <input type="text" name="pickup1_period" class="input-box" value="{st.get("pickup1_period", "")}" />
+      <div style="font-size:13px;font-weight:800;margin-bottom:4px;">ピックアップ2 期間</div>
+      <input type="text" name="pickup2_period" class="input-box" value="{st.get("pickup2_period", "")}" />
+      <button type="submit" style="width:100%;background:#1d4ed8;color:#ffffff;border:none;border-radius:12px;padding:12px;font-size:15px;font-weight:900;cursor:pointer;">
+        設定を保存する
+      </button>
     </form>
     """
-    return render_template_string(
-        SUBPAGE_TEMPLATE,
-        user=user,
-        page_title="管理者ダッシュボード",
-        message=msg,
-        body_html=body_html,
-    )
+    return render_shell(user, "管理者画面", html)
 
 
 if __name__ == "__main__":
