@@ -1,25 +1,58 @@
-from datetime import datetime
 import os
-import random
-import secrets
-import smtplib
-from email.mime.text import MIMEText
 import json
+import random
+from functools import wraps
+from urllib.parse import quote
 import requests
-from flask import Flask, request, redirect, url_for, render_template_string, make_response
+from flask import (
+    Flask,
+    request,
+    redirect,
+    url_for,
+    session,
+    render_template_string,
+    jsonify,
+)
 
 app = Flask(__name__)
+app.secret_key = os.environ.get("SECRET_KEY", "yoyo-gatya-secret-key-2026")
 
-SUPABASE_URL = (os.getenv("SUPABASE_URL") or "").rstrip("/")
-SUPABASE_KEY = os.getenv("SUPABASE_KEY") or ""
-YOYO_STATE_PATH = os.path.join(os.path.dirname(__file__), "yoyo_state_iriam.json")
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
+SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
+ADMIN_PASS = os.environ.get("ADMIN_PASS", "miwa-admin")
 
-# 管理者ログイン用（必要に応じて環境変数で変更してください）
-ADMIN_PASS = os.getenv("ADMIN_PASS", "miwa-admin")
+# ピックアップガチャのスライドショーデータ（必要に応じて画像URLや期間を変更可能）
+PICKUP_SLIDES = [
+    {
+        "id": 1,
+        "tab_label": "ピックアップ1",
+        "period": "12/13 〜 12/20",
+        "image_url": "/static/pickup1.png",
+        "caption": "ピックアップガチャ 第1弾",
+    },
+    {
+        "id": 2,
+        "tab_label": "ピックアップ2",
+        "period": "12/21 〜 12/28",
+        "image_url": "/static/pickup2.png",
+        "caption": "ピックアップガチャ 第2弾",
+    },
+    {
+        "id": 3,
+        "tab_label": "スペシャル",
+        "period": "期間限定開催中",
+        "image_url": "/static/pickup3.png",
+        "caption": "スペシャルピックアップ",
+    },
+]
 
-# Gmail送信設定（環境変数で設定してください）
-GMAIL_SENDER = os.getenv("GMAIL_SENDER", "")
-GMAIL_APP_PASSWORD = os.getenv("GMAIL_APP_PASSWORD", "")
+# デフォルトの景品データ（Supabaseテーブルが空または未設定時のフォールバック用）
+DEFAULT_PRIZES = [
+    {"id": 1, "name": "SSR 限定アクスタ", "rarity": "SSR", "weight": 8, "points_value": 500},
+    {"id": 2, "name": "SR ブロマイド", "rarity": "SR", "weight": 22, "points_value": 200},
+    {"id": 3, "name": "R 缶バッジ", "rarity": "R", "weight": 35, "points_value": 80},
+    {"id": 4, "name": "N ステッカー", "rarity": "N", "weight": 35, "points_value": 30},
+]
 
 
 def sb_headers():
@@ -31,722 +64,882 @@ def sb_headers():
     }
 
 
-def sb_select(table: str, params: dict | None = None) -> list[dict]:
-    if not SUPABASE_URL or not SUPABASE_KEY:
-        raise RuntimeError("SUPABASE_URL と SUPABASE_KEY の環境変数を設定してください。")
-    r = requests.get(f"{SUPABASE_URL}/rest/v1/{table}", headers=sb_headers(), params=params or {}, timeout=20)
-    r.raise_for_status()
-    return r.json()
+def sb_configured():
+    return bool(SUPABASE_URL and SUPABASE_KEY)
 
 
-def sb_insert(table: str, payload: dict | list[dict]) -> list[dict]:
-    r = requests.post(f"{SUPABASE_URL}/rest/v1/{table}", headers=sb_headers(), json=payload, timeout=20)
-    r.raise_for_status()
-    data = r.json()
-    return data if isinstance(data, list) else [data]
-
-
-def sb_patch(table: str, params: dict, payload: dict) -> list[dict]:
-    r = requests.patch(f"{SUPABASE_URL}/rest/v1/{table}", headers=sb_headers(), params=params, json=payload, timeout=20)
-    r.raise_for_status()
-    data = r.json()
-    return data if isinstance(data, list) else [data]
-
-
-def generate_unique_pin() -> str:
-    while True:
-        pin = f"{random.randint(100000, 999999)}"
-        exists = sb_select("users", {"pin": f"eq.{pin}", "select": "id"})
-        if not exists:
-            return pin
-
-
-def send_gmail(to_addr: str, subject: str, body: str) -> tuple[bool, str]:
-    to_addr = (to_addr or "").strip()
-    if not to_addr:
-        return False, "宛先Gmail未設定"
-    if not GMAIL_SENDER or not GMAIL_APP_PASSWORD:
-        print(f"[Gmailシミュレーション] To: {to_addr} | Subject: {subject}\n{body}")
-        return True, "送信元未設定のためコンソール出力のみ"
+def sb_get(table, params=None):
+    if not sb_configured():
+        return None
     try:
-        msg = MIMEText(body, "plain", "utf-8")
-        msg["Subject"] = subject
-        msg["From"] = GMAIL_SENDER
-        msg["To"] = to_addr
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as server:
-            server.login(GMAIL_SENDER, GMAIL_APP_PASSWORD)
-            server.send_message(msg)
-        return True, "送信成功"
-    except Exception as e:
-        print(f"[Gmail送信エラー] {e}")
-        return False, str(e)
+        url = f"{SUPABASE_URL}/rest/v1/{table}"
+        res = requests.get(url, headers=sb_headers(), params=params or {}, timeout=10)
+        if res.status_code == 200:
+            return res.json()
+    except requests.RequestException:
+        pass
+    return None
 
 
-def get_setting(key: str) -> str:
-    rows = sb_select("app_settings", {"key": f"eq.{key}", "select": "value"})
-    return rows[0]["value"] if rows else ""
+def sb_patch(table, match_col, match_val, payload):
+    if not sb_configured():
+        return None
+    try:
+        url = f"{SUPABASE_URL}/rest/v1/{table}"
+        params = {match_col: f"eq.{match_val}"}
+        res = requests.patch(url, headers=sb_headers(), params=params, json=payload, timeout=10)
+        if res.status_code in (200, 204):
+            return res.json() if res.text else []
+    except requests.RequestException:
+        pass
+    return None
 
 
-def set_setting(key: str, value: str):
-    existing = sb_select("app_settings", {"key": f"eq.{key}", "select": "key"})
-    if existing:
-        sb_patch("app_settings", {"key": f"eq.{key}"}, {"value": value})
-    else:
-        sb_insert("app_settings", {"key": key, "value": value})
-
-
-def init_seed_data():
-    for k, v in [("admin_gmail", ""), ("schedule_image_url", "")]:
-        if not sb_select("app_settings", {"key": f"eq.{k}", "select": "key"}):
-            sb_insert("app_settings", {"key": k, "value": v})
-
-    if not sb_select("gacha_items", {"select": "id", "limit": 1}):
-        sample_items = [
-            {"name": "【あたり】特別ボイス＆名前呼び権", "tier": "hit", "weight": 5, "description": "管理者に自動通知されるあたり枠！", "exchange_cost": 99},
-            {"name": "【あたり】限定アイコン枠", "tier": "hit", "weight": 10, "description": "レアなあたりアイテム。", "exchange_cost": 99},
-            {"name": "ヨヨのひとことメモ", "tier": "normal", "weight": 35, "description": "通常景品。図鑑に登録されます。", "exchange_cost": 3},
-            {"name": "おやつチケットのかけら", "tier": "normal", "weight": 25, "description": "交換素材としても使える通常景品。", "exchange_cost": 2},
-            {"name": "ハズレ（空気）", "tier": "miss", "weight": 25, "description": "今回はハズレ。また挑戦しよう！", "exchange_cost": 1},
-        ]
-        sb_insert("gacha_items", sample_items)
-
-    if not sb_select("announcements", {"select": "id", "limit": 1}):
-        sb_insert(
-            "announcements",
-            {
-                "title": "ガチャアプリ公開！",
-                "body": "1回100p / 11連1000pで回せます。あたりが出ると管理者へ自動通知されます。",
-                "created_at": datetime.now().isoformat(),
-            },
-        )
-
-    if os.path.exists(YOYO_STATE_PATH):
-        try:
-            with open(YOYO_STATE_PATH, "r", encoding="utf-8") as f:
-                yoyo_data = json.load(f)
-            known = yoyo_data.get("known_users", [])
-            reg_dates = yoyo_data.get("user_registered_dates", {})
-            pts_map = yoyo_data.get("user_points", {})
-            for uname in known:
-                exists = sb_select("users", {"name": f"eq.{uname}", "select": "id"})
-                if not exists:
-                    pin = generate_unique_pin()
-                    token = secrets.token_urlsafe(12)
-                    reg_d = reg_dates.get(uname) or datetime.now().strftime("%Y-%m-%d %H:%M")
-                    init_pt = max(1000, int(pts_map.get(uname, 1000)))
-                    sb_insert(
-                        "users",
-                        {
-                            "name": uname,
-                            "pin": pin,
-                            "token": token,
-                            "points": init_pt,
-                            "user_gmail": "",
-                            "email_notify": True,
-                            "memo": "ヨヨ記憶から取り込み",
-                            "join_log": f"登録/入室記録: {reg_d}",
-                        },
-                    )
-        except Exception as e:
-            print(f"[yoyo_state取り込みエラー] {e}")
-
-    if not sb_select("users", {"select": "id", "limit": 1}):
-        pin = generate_unique_pin()
-        token = secrets.token_urlsafe(12)
-        now_s = datetime.now().strftime("%Y-%m-%d %H:%M")
-        created = sb_insert(
-            "users",
-            {
-                "name": "テスト視聴者",
-                "pin": pin,
-                "token": token,
-                "points": 1500,
-                "user_gmail": "",
-                "email_notify": True,
-                "memo": "初期テストユーザー",
-                "join_log": f"初回作成: {now_s}",
-            },
-        )
-        if created:
-            sb_insert(
-                "gift_logs",
-                {
-                    "user_id": created[0]["id"],
-                    "gift_name": "はろー！",
-                    "points": 10,
-                },
-            )
+def sb_post(table, payload):
+    if not sb_configured():
+        return None
+    try:
+        url = f"{SUPABASE_URL}/rest/v1/{table}"
+        res = requests.post(url, headers=sb_headers(), json=payload, timeout=10)
+        if res.status_code in (200, 201):
+            return res.json() if res.text else []
+    except requests.RequestException:
+        pass
+    return None
 
 
 def get_current_user():
-    token = request.cookies.get("gacha_user_token", "")
-    if not token:
+    username = session.get("user")
+    if not username:
         return None
-    rows = sb_select("users", {"token": f"eq.{token}", "limit": 1})
-    return rows[0] if rows else None
+    rows = sb_get("users", {"username": f"eq.{username}", "select": "*"})
+    if rows and len(rows) > 0:
+        return rows[0]
+    return {
+        "username": username,
+        "points": int(session.get("fallback_points", 1000)),
+        "tickets": int(session.get("fallback_tickets", 1)),
+        "monthly_points": int(session.get("fallback_monthly_points", 1000)),
+        "collection": session.get("fallback_collection", []),
+    }
 
 
-def add_inventory_count(user_id: int, item_id: int, delta: int):
-    rows = sb_select("user_inventory", {"user_id": f"eq.{user_id}", "item_id": f"eq.{item_id}", "limit": 1})
-    if rows:
-        cur_cnt = int(rows[0]["count"])
-        sb_patch("user_inventory", {"id": f"eq.{rows[0]['id']}"}, {"count": max(0, cur_cnt + delta)})
-    else:
-        sb_insert("user_inventory", {"user_id": user_id, "item_id": item_id, "count": max(0, delta)})
+def update_user_state(username, points, tickets, monthly_points, collection):
+    session["fallback_points"] = points
+    session["fallback_tickets"] = tickets
+    session["fallback_monthly_points"] = monthly_points
+    session["fallback_collection"] = collection
+    sb_patch(
+        "users",
+        "username",
+        username,
+        {
+            "points": points,
+            "tickets": tickets,
+            "monthly_points": monthly_points,
+            "collection": collection,
+        },
+    )
 
 
-def run_gacha_draws(user: dict, times: int, cost: int):
-    items = sb_select("gacha_items", {"weight": "gt.0", "order": "id.asc"})
-    if not items:
-        return [], "ガチャ景品が登録されていません。"
+def get_ranking():
+    rows = sb_get(
+        "users",
+        {"select": "username,monthly_points,points", "order": "monthly_points.desc", "limit": 3},
+    )
+    if rows and len(rows) > 0:
+        result = []
+        for r in rows[:3]:
+            pts = r.get("monthly_points")
+            if pts is None:
+                pts = r.get("points", 0)
+            result.append({"username": r.get("username", "---"), "points": int(pts or 0)})
+        while len(result) < 3:
+            result.append({"username": "---", "points": 0})
+        return result
 
-    weights = [max(1, int(it["weight"])) for it in items]
-    drawn = random.choices(items, weights=weights, k=times)
+    current = session.get("user") or "(登録ユーザー名)"
+    cur_pts = int(session.get("fallback_monthly_points", 1000))
+    return [
+        {"username": current, "points": cur_pts},
+        {"username": "---", "points": 0},
+        {"username": "---", "points": 0},
+    ]
 
-    new_points = int(user["points"]) - cost
-    sb_patch("users", {"id": f"eq.{user['id']}"}, {"points": new_points})
 
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    admin_gmail = get_setting("admin_gmail")
+def get_prizes():
+    rows = sb_get("prizes", {"select": "*", "order": "id.asc"})
+    if rows and len(rows) > 0:
+        cleaned = []
+        for p in rows:
+            cleaned.append(
+                {
+                    "id": p.get("id"),
+                    "name": p.get("name", "景品"),
+                    "rarity": p.get("rarity", "N"),
+                    "weight": max(1, int(p.get("weight", 10) or 10)),
+                    "points_value": int(p.get("points_value", 50) or 50),
+                }
+            )
+        return cleaned
+    return DEFAULT_PRIZES
 
-    for it in drawn:
-        add_inventory_count(int(user["id"]), int(it["id"]), 1)
-        if it["tier"] == "hit":
-            if admin_gmail:
-                send_gmail(
-                    admin_gmail,
-                    f"【ガチャあたり報告】{user['name']}さんが「{it['name']}」を当てました！",
-                    f"日時: {now_str}\nユーザー名: {user['name']}（PIN: {user['pin']}）\n当選景品: {it['name']}\n",
-                )
-            if user.get("email_notify") and user.get("user_gmail"):
-                send_gmail(
-                    user["user_gmail"],
-                    f"【あたりおめでとうございます！】「{it['name']}」に当選しました",
-                    f"{user['name']}さん、おめでとうございます！\n{now_str} に「{it['name']}」を当てました。\n",
-                )
 
-    return drawn, ""
+def draw_once(prizes):
+    weights = [p["weight"] for p in prizes]
+    return random.choices(prizes, weights=weights, k=1)[0]
+
+
+def admin_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        if not session.get("is_admin"):
+            return redirect(url_for("admin_login"))
+        return f(*args, **kwargs)
+
+    return decorated
 
 
 BASE_STYLE = """
 <style>
-  body { font-family: sans-serif; margin: 0; padding: 0 0 80px 0; background: #f5f6fa; color: #222; }
-  .top-gift-bar { background: #1e272e; color: #fff; padding: 10px 14px; font-size: 13px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px; }
-  .container { max-width: 760px; margin: 14px auto; padding: 0 14px; }
-  .card { background: #fff; border-radius: 10px; padding: 14px; margin-bottom: 14px; box-shadow: 0 2px 6px rgba(0,0,0,0.06); }
-  .btn { display: inline-block; padding: 10px 16px; border-radius: 8px; border: none; background: #3742fa; color: #fff; font-weight: bold; text-decoration: none; cursor: pointer; }
-  .btn-hit { background: #ff4757; }
-  .bottom-nav { position: fixed; bottom: 0; left: 0; right: 0; background: #fff; border-top: 1px solid #ddd; display: flex; z-index: 100; }
-  .bottom-nav a { flex: 1; text-align: center; padding: 12px 6px; text-decoration: none; color: #222; font-weight: bold; font-size: 14px; }
-  .bottom-nav a.active { background: #eef2ff; color: #3742fa; }
-  input, textarea, select { width: 100%; box-sizing: border-box; padding: 8px; margin: 4px 0 10px; border: 1px solid #ccc; border-radius: 6px; }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  th, td { border-bottom: 1px solid #eee; padding: 8px; text-align: left; }
+  :root {
+    --bg-main: linear-gradient(160deg, #162a6d 0%, #2b59c3 55%, #5c8df6 100%);
+    --bg-pattern: rgba(255, 255, 255, 0.08);
+    --surface-card: #d9dce2;
+    --surface-sub: #c7cdd8;
+    --text-dark: #111827;
+    --text-light: #ffffff;
+    --badge-grad: linear-gradient(180deg, #7c6cf0 0%, #6be0d4 100%);
+    --badge-text: #111827;
+    --nav-bg: #b8e8dc;
+    --nav-icon: #111827;
+    --btn-border: rgba(255, 255, 255, 0.25);
+  }
+
+  body[data-theme="candy"] {
+    --bg-main: linear-gradient(160deg, #ff7eb3 0%, #ff9a76 55%, #ffd166 100%);
+    --bg-pattern: rgba(255, 255, 255, 0.14);
+    --surface-card: #fff7ed;
+    --surface-sub: #ffedd5;
+    --text-dark: #29151c;
+    --text-light: #ffffff;
+    --badge-grad: linear-gradient(180deg, #ff5e99 0%, #ffbe55 100%);
+    --badge-text: #1f1016;
+    --nav-bg: #fde68a;
+    --nav-icon: #29151c;
+    --btn-border: rgba(255, 255, 255, 0.45);
+  }
+
+  body[data-theme="neon"] {
+    --bg-main: linear-gradient(160deg, #0b0f24 0%, #191638 55%, #28144a 100%);
+    --bg-pattern: rgba(0, 245, 212, 0.07);
+    --surface-card: #1e243b;
+    --surface-sub: #2a3252;
+    --text-dark: #f8fafc;
+    --text-light: #f8fafc;
+    --badge-grad: linear-gradient(180deg, #00f5d4 0%, #9b5de5 100%);
+    --badge-text: #0b0f24;
+    --nav-bg: #312e81;
+    --nav-icon: #f8fafc;
+    --btn-border: rgba(0, 245, 212, 0.35);
+  }
+
+  body[data-theme="pastel"] {
+    --bg-main: linear-gradient(160deg, #d8d4f2 0%, #e7d9f0 55%, #d6ece8 100%);
+    --bg-pattern: rgba(255, 255, 255, 0.28);
+    --surface-card: #faf8ff;
+    --surface-sub: #efeafd;
+    --text-dark: #2d2a3e;
+    --text-light: #2d2a3e;
+    --badge-grad: linear-gradient(180deg, #b8a9f5 0%, #9de3d8 100%);
+    --badge-text: #231f36;
+    --nav-bg: #d8f3dc;
+    --nav-icon: #231f36;
+    --btn-border: rgba(45, 42, 62, 0.14);
+  }
+
+  body[data-theme="gold"] {
+    --bg-main: linear-gradient(160deg, #141726 0%, #232942 55%, #3a3222 100%);
+    --bg-pattern: rgba(245, 196, 81, 0.08);
+    --surface-card: #f4efe2;
+    --surface-sub: #e6dec8;
+    --text-dark: #1f1b14;
+    --text-light: #fff8e7;
+    --badge-grad: linear-gradient(180deg, #f5c451 0%, #d4942a 100%);
+    --badge-text: #1f1b14;
+    --nav-bg: #f3dfb0;
+    --nav-icon: #1f1b14;
+    --btn-border: rgba(245, 196, 81, 0.45);
+  }
+
+  * {
+    box-sizing: border-box;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    font-family: "Hiragino Kaku Gothic ProN", "Yu Gothic", "Meiryo", sans-serif;
+    background: var(--bg-main);
+    color: var(--text-light);
+    transition: background 0.25s ease, color 0.25s ease;
+    position: relative;
+    overflow-x: hidden;
+  }
+
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    background-image:
+      linear-gradient(45deg, var(--bg-pattern) 25%, transparent 25%),
+      linear-gradient(-45deg, var(--bg-pattern) 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, var(--bg-pattern) 75%),
+      linear-gradient(-45deg, transparent 75%, var(--bg-pattern) 75%);
+    background-size: 56px 56px;
+    background-position: 0 0, 0 28px, 28px -28px, -28px 0;
+    z-index: 0;
+  }
+
+  .app-shell {
+    position: relative;
+    z-index: 1;
+    max-width: 520px;
+    margin: 0 auto;
+    min-height: 100vh;
+    padding: 12px 12px 92px;
+  }
+
+  .top-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+
+  .hamburger-btn {
+    width: 44px;
+    height: 40px;
+    background: transparent;
+    border: none;
+    color: var(--text-light);
+    font-size: 26px;
+    line-height: 1;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .status-pills {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  .status-pill {
+    background: var(--surface-card);
+    color: var(--text-dark);
+    border-radius: 999px;
+    padding: 6px 14px;
+    font-size: 12px;
+    font-weight: 700;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.16);
+  }
+
+  .drawer-backdrop {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.52);
+    z-index: 40;
+  }
+
+  .drawer-backdrop.open {
+    display: block;
+  }
+
+  .drawer-panel {
+    position: fixed;
+    top: 0;
+    left: -300px;
+    width: 280px;
+    max-width: 85vw;
+    height: 100vh;
+    background: var(--surface-card);
+    color: var(--text-dark);
+    z-index: 50;
+    padding: 18px 16px;
+    overflow-y: auto;
+    transition: left 0.25s ease;
+    box-shadow: 4px 0 18px rgba(0, 0, 0, 0.28);
+  }
+
+  .drawer-panel.open {
+    left: 0;
+  }
+
+  .drawer-title {
+    font-size: 15px;
+    font-weight: 800;
+    margin: 0 0 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .drawer-section-label {
+    font-size: 12px;
+    font-weight: 700;
+    opacity: 0.75;
+    margin: 14px 0 8px;
+  }
+
+  .theme-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+
+  .theme-btn {
+    width: 100%;
+    text-align: left;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 2px solid transparent;
+    background: var(--surface-sub);
+    color: var(--text-dark);
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .theme-btn.active {
+    border-color: #2563eb;
+    box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.22);
+  }
+
+  .theme-swatch {
+    width: 38px;
+    height: 16px;
+    border-radius: 999px;
+    border: 1px solid rgba(0, 0, 0, 0.2);
+    flex-shrink: 0;
+  }
+
+  .ranking-heading {
+    text-align: center;
+    font-size: 18px;
+    font-weight: 800;
+    margin: 4px 0 12px;
+    letter-spacing: 0.04em;
+    text-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
+  }
+
+  .ranking-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 8px;
+  }
+
+  .rank-star {
+    width: 58px;
+    height: 44px;
+    background: var(--surface-card);
+    color: var(--text-dark);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    font-weight: 800;
+    flex-shrink: 0;
+    clip-path: polygon(50% 0%, 62% 38%, 100% 50%, 62% 62%, 50% 100%, 38% 62%, 0% 50%, 38% 38%);
+  }
+
+  .rank-bar {
+    flex: 1;
+    background: var(--surface-card);
+    color: var(--text-dark);
+    border-radius: 999px;
+    padding: 9px 16px;
+    font-size: 13px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.14);
+  }
+
+  .main-stage {
+    display: flex;
+    gap: 8px;
+    align-items: flex-start;
+    margin-top: 12px;
+  }
+
+  .left-tabs {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    width: 82px;
+    flex-shrink: 0;
+    margin-top: 18px;
+  }
+
+  .pickup-tab-btn {
+    background: var(--surface-card);
+    color: var(--text-dark);
+    border: 2px solid transparent;
+    border-radius: 999px;
+    padding: 9px 6px;
+    font-size: 11px;
+    font-weight: 800;
+    cursor: pointer;
+    text-align: center;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    box-shadow: 0 2px 5px rgba(0, 0, 0, 0.16);
+    transition: transform 0.15s ease, border-color 0.15s ease;
+  }
+
+  .pickup-tab-btn.active {
+    border-color: #3b82f6;
+    transform: translateX(3px);
+  }
+
+  .slider-box {
+    position: relative;
+    flex: 1;
+    background: var(--surface-card);
+    color: var(--text-dark);
+    border-radius: 10px;
+    overflow: hidden;
+    min-height: 290px;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.2);
+  }
+
+  .pickup-badge {
+    position: absolute;
+    top: 0;
+    right: 18px;
+    z-index: 4;
+    background: var(--badge-grad);
+    color: var(--badge-text);
+    padding: 12px 10px 18px;
+    font-size: 11px;
+    font-weight: 800;
+    line-height: 1.35;
+    text-align: center;
+    clip-path: polygon(0 0, 100% 0, 100% 82%, 50% 100%, 0 82%);
+  }
+
+  .slider-track {
+    display: flex;
+    width: 100%;
+    height: 100%;
+    min-height: 290px;
+    transition: transform 0.32s ease;
+  }
+
+  .slide-item {
+    min-width: 100%;
+    min-height: 290px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 20px 44px;
+    text-align: center;
+    position: relative;
+  }
+
+  .slide-item img {
+    width: 100%;
+    height: 290px;
+    object-fit: cover;
+    display: block;
+  }
+
+  .slide-placeholder {
+    font-size: 14px;
+    font-weight: 700;
+    line-height: 1.6;
+  }
+
+  .arrow-btn {
+    position: absolute;
+    top: 50%;
+    transform: translateY(-50%);
+    z-index: 4;
+    background: transparent;
+    border: none;
+    color: var(--text-dark);
+    font-size: 28px;
+    font-weight: 900;
+    cursor: pointer;
+    padding: 6px;
+    line-height: 1;
+    text-shadow: 0 0 8px rgba(255, 255, 255, 0.85);
+  }
+
+  .arrow-prev {
+    left: 4px;
+  }
+
+  .arrow-next {
+    right: 4px;
+  }
+
+  .slider-dots {
+    position: absolute;
+    bottom: 8px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 4;
+    display: flex;
+    gap: 7px;
+  }
+
+  .dot-btn {
+    width: 9px;
+    height: 9px;
+    border-radius: 999px;
+    border: none;
+    padding: 0;
+    cursor: pointer;
+    background: rgba(17, 24, 39, 0.3);
+  }
+
+  .dot-btn.active {
+    background: var(--text-dark);
+    transform: scale(1.2);
+  }
+
+  .spin-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+    margin-top: 16px;
+  }
+
+  .spin-btn {
+    background: var(--surface-card);
+    color: var(--text-dark);
+    border: 1px solid var(--btn-border);
+    border-radius: 999px;
+    padding: 12px 10px;
+    font-size: 13px;
+    font-weight: 800;
+    line-height: 1.35;
+    text-align: center;
+    cursor: pointer;
+    box-shadow: 0 3px 8px rgba(0, 0, 0, 0.18);
+  }
+
+  .spin-btn:active {
+    transform: scale(0.98);
+  }
+
+  .result-box {
+    margin-top: 14px;
+    background: var(--surface-card);
+    color: var(--text-dark);
+    border-radius: 14px;
+    padding: 14px;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
+  }
+
+  .result-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 8px;
+  }
+
+  .result-chip {
+    background: var(--surface-sub);
+    color: var(--text-dark);
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 12px;
+    font-weight: 700;
+  }
+
+  .bottom-nav {
+    position: fixed;
+    left: 50%;
+    bottom: 10px;
+    transform: translateX(-50%);
+    width: calc(100% - 24px);
+    max-width: 496px;
+    display: grid;
+    grid-template-columns: 1fr 1fr 1fr;
+    gap: 10px;
+    z-index: 30;
+  }
+
+  .nav-item {
+    background: var(--nav-bg);
+    color: var(--nav-icon);
+    text-decoration: none;
+    border-radius: 14px;
+    padding: 10px 8px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 20px;
+    font-weight: 800;
+    box-shadow: 0 4px 10px rgba(0, 0, 0, 0.22);
+  }
+
+  .panel-card {
+    background: var(--surface-card);
+    color: var(--text-dark);
+    border-radius: 14px;
+    padding: 16px;
+    margin-top: 10px;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
+  }
+
+  .field-input {
+    width: 100%;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid rgba(0, 0, 0, 0.2);
+    background: #ffffff;
+    color: #111827;
+    font-size: 14px;
+    margin-bottom: 10px;
+  }
+
+  .primary-btn {
+    background: var(--badge-grad);
+    color: var(--badge-text);
+    border: none;
+    border-radius: 10px;
+    padding: 10px 16px;
+    font-size: 13px;
+    font-weight: 800;
+    cursor: pointer;
+  }
+
+  .flash-msg {
+    background: #fef08a;
+    color: #1f2937;
+    border-radius: 10px;
+    padding: 10px 12px;
+    font-size: 13px;
+    font-weight: 700;
+    margin-bottom: 10px;
+  }
 </style>
 """
 
+THEME_DRAWER_AND_SCRIPT = """
+<div id="drawerBackdrop" class="drawer-backdrop" onclick="toggleDrawer(false)"></div>
+<aside id="drawerPanel" class="drawer-panel" aria-label="メニューとカラー設定">
+  <div class="drawer-title">
+    <span>メニュー・テーマ</span>
+    <button type="button" onclick="toggleDrawer(false)" style="border:none;background:transparent;font-size:18px;cursor:pointer;color:inherit;">✕</button>
+  </div>
 
-@app.route("/")
-def index():
-    q_token = (request.args.get("token") or "").strip()
-    if q_token:
-        target_u = sb_select("users", {"token": f"eq.{q_token}", "limit": 1})
-        if target_u:
-            resp = make_response(redirect(url_for("index")))
-            resp.set_cookie("gacha_user_token", target_u[0]["token"], max_age=60 * 60 * 24 * 365)
-            return resp
+  <div style="font-size:13px;font-weight:700;margin-bottom:8px;">
+    ログイン中: {{ user.username if user else 'ゲスト' }}
+  </div>
+  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+    <a href="{{ url_for('login') }}" style="font-size:12px;font-weight:700;color:inherit;">ログイン切替</a>
+    <a href="{{ url_for('admin_login') }}" style="font-size:12px;font-weight:700;color:inherit;">管理者画面</a>
+    {% if user %}
+    <a href="{{ url_for('logout') }}" style="font-size:12px;font-weight:700;color:inherit;">ログアウト</a>
+    {% endif %}
+  </div>
 
-    user = get_current_user()
-    announcements = sb_select("announcements", {"order": "id.desc", "limit": 5})
-    sched_img = get_setting("schedule_image_url")
+  <div class="drawer-section-label">カラーテンプレートを選択</div>
+  <div class="theme-grid">
+    <button type="button" class="theme-btn" data-theme-choice="royal" onclick="setTheme('royal')">
+      <span>ロイヤルブルー</span>
+      <span class="theme-swatch" style="background:linear-gradient(90deg,#162a6d,#5c8df6);"></span>
+    </button>
+    <button type="button" class="theme-btn" data-theme-choice="candy" onclick="setTheme('candy')">
+      <span>ポップ＆キャンディ</span>
+      <span class="theme-swatch" style="background:linear-gradient(90deg,#ff7eb3,#ffd166);"></span>
+    </button>
+    <button type="button" class="theme-btn" data-theme-choice="neon" onclick="setTheme('neon')">
+      <span>ダーク＆ネオン</span>
+      <span class="theme-swatch" style="background:linear-gradient(90deg,#0b0f24,#00f5d4);"></span>
+    </button>
+    <button type="button" class="theme-btn" data-theme-choice="pastel" onclick="setTheme('pastel')">
+      <span>パステル</span>
+      <span class="theme-swatch" style="background:linear-gradient(90deg,#d8d4f2,#d6ece8);"></span>
+    </button>
+    <button type="button" class="theme-btn" data-theme-choice="gold" onclick="setTheme('gold')">
+      <span>ゴールド</span>
+      <span class="theme-swatch" style="background:linear-gradient(90deg,#141726,#f5c451);"></span>
+    </button>
+  </div>
+</aside>
 
-    if not user:
-        users_list = sb_select("users", {"select": "id,name,token", "order": "id.asc"})
-        return render_template_string(
-            BASE_STYLE + """
-            <div class="top-gift-bar"><span>未ログイン：PINまたは専用URLからログインしてください</span><a href="/admin" style="color:#70a1ff;">管理者画面へ</a></div>
-            <div class="container">
-              <div class="card">
-                <h2>PIN番号でログイン</h2>
-                <form method="post" action="/login_pin">
-                  <label>あなたのPIN番号（6桁）</label>
-                  <input type="text" name="pin" placeholder="例: 123456" required>
-                  <button class="btn" type="submit">ログインしてガチャへ</button>
-                </form>
-              </div>
-              <div class="card">
-                <h3>クイック選択（テスト用）</h3>
-                {% for u in users_list %}
-                  <p><a href="/?token={{ u['token'] }}">{{ u['name'] }}（専用URLで開く）</a></p>
-                {% endfor %}
-              </div>
-              {% if sched_img %}
-              <div class="card"><h3>配信スケジュール</h3><img src="{{ sched_img }}" style="max-width:100%;border-radius:8px;"></div>
-              {% endif %}
-              <div class="card">
-                <h3>お知らせ</h3>
-                {% for a in announcements %}
-                  <p><strong>{{ a['title'] }}</strong>（{{ a['created_at'] }}）<br>{{ a['body'] }}</p>
-                {% endfor %}
-              </div>
+<script>
+  const THEME_KEY = "yoyo_gatya_color_theme";
+  const VALID_THEMES = ["royal", "candy", "neon", "pastel", "gold"];
+
+  function toggleDrawer(open) {
+    const backdrop = document.getElementById("drawerBackdrop");
+    const panel = document.getElementById("drawerPanel");
+    if (!backdrop || !panel) return;
+    if (open) {
+      backdrop.classList.add("open");
+      panel.classList.add("open");
+    } else {
+      backdrop.classList.remove("open");
+      panel.classList.remove("open");
+    }
+  }
+
+  function refreshThemeButtons(activeTheme) {
+    document.querySelectorAll("[data-theme-choice]").forEach((btn) => {
+      btn.classList.toggle("active", btn.getAttribute("data-theme-choice") === activeTheme);
+    });
+  }
+
+  function setTheme(themeName) {
+    const chosen = VALID_THEMES.includes(themeName) ? themeName : "royal";
+    document.body.setAttribute("data-theme", chosen);
+    try {
+      localStorage.setItem(THEME_KEY, chosen);
+    } catch (e) {}
+    refreshThemeButtons(chosen);
+  }
+
+  (function initThemeOnLoad() {
+    let saved = "royal";
+    try {
+      saved = localStorage.getItem(THEME_KEY) || "royal";
+    } catch (e) {}
+    setTheme(saved);
+  })();
+</script>
+"""
+
+INDEX_TEMPLATE = (
+    BASE_STYLE
+    + """
+<body>
+  <div class="app-shell">
+    <div class="top-bar">
+      <button type="button" class="hamburger-btn" aria-label="メニューを開く" onclick="toggleDrawer(true)">&#9776;</button>
+      <div class="status-pills">
+        <div class="status-pill" id="ticketsPill">チケットの数 : {{ user.tickets if user else 0 }}</div>
+        <div class="status-pill" id="pointsPill">持ちポイントの数 : {{ user.points if user else 0 }}p</div>
+      </div>
+    </div>
+
+    {% if message %}
+    <div class="flash-msg">{{ message }}</div>
+    {% endif %}
+
+    <h1 class="ranking-heading">今月の累計ポイントランキング</h1>
+    {% for item in ranking %}
+    <div class="ranking-row">
+      <div class="rank-star">{{ loop.index }}位</div>
+      <div class="rank-bar">
+        <span>{{ item.username }}</span>
+        <span>{{ item.points }}p</span>
+      </div>
+    </div>
+    {% endfor %}
+
+    <div class="main-stage">
+      <div class="left-tabs" id="pickupTabs">
+        {% for s in slides %}
+        <button
+          type="button"
+          class="pickup-tab-btn {% if loop.index0 == 0 %}active{% endif %}"
+          data-slide-tab="{{ loop.index0 }}"
+          onclick="goToSlide({{ loop.index0 }})"
+        >{{ s.tab_label }}</button>
+        {% endfor %}
+      </div>
+
+      <div class="slider-box">
+        <div class="pickup-badge" id="pickupPeriodBadge">
+          ピックアップ期間<br>{{ slides[0].period if slides else '表示' }}
+        </div>
+
+        <button type="button" class="arrow-btn arrow-prev" aria-label="前の画像" onclick="prevSlide()">&#10094;</button>
+        <button type="button" class="arrow-btn arrow-next" aria-label="次の画像" onclick="nextSlide()">&#10095;</button>
+
+        <div class="slider-track" id="sliderTrack">
+          {% for s in slides %}
+          <div class="slide-item">
+            <img
+              src="{{ s.image_url }}"
+              alt="{{ s.caption }}"
+              onerror="this.style.display='none'; this.nextElementSibling.style.display='block';"
+            />
+            <div class="slide-placeholder" style="display:none;">
+              ピックアップガチャの画像<br><span style="font-size:12px;opacity:0.8;">{{ s.caption }} ({{ s.period }})</span>
             </div>
-            """,
-            users_list=users_list,
-            announcements=announcements,
-            sched_img=sched_img,
-        )
-
-    gifts = sb_select("gift_logs", {"user_id": f"eq.{user['id']}", "order": "id.desc", "limit": 10})
-    gift_summary = "、".join([f"{g['gift_name']}({g['points']}pt)" for g in gifts]) if gifts else "まだギフト履歴なし"
-
-    return render_template_string(
-        BASE_STYLE + """
-        <div class="top-gift-bar">
-          <div><strong>{{ user['name'] }}</strong> さんの投げたギフト: {{ gift_summary }}</div>
-          <div>保有: <strong>{{ user['points'] }}p</strong> | <a href="/admin" style="color:#70a1ff;">管理</a></div>
+          </div>
+          {% endfor %}
         </div>
-        <div class="container">
-          <div class="card">
-            <h2>ガチャを回す</h2>
-            <p>1回：<strong>100p</strong> ／ 11連：<strong>1,000p</strong>（現在: <strong>{{ user['points'] }}p</strong>）</p>
-            <form method="post" action="/draw" style="display:inline-block;margin-right:8px;">
-              <input type="hidden" name="mode" value="1">
-              <button class="btn" type="submit">1回回す（100p）</button>
-            </form>
-            <form method="post" action="/draw" style="display:inline-block;">
-              <input type="hidden" name="mode" value="11">
-              <button class="btn btn-hit" type="submit">11連回す（1,000p）</button>
-            </form>
-          </div>
 
-          {% if sched_img %}
-          <div class="card">
-            <h3>配信スケジュール</h3>
-            <img src="{{ sched_img }}" style="max-width:100%;border-radius:8px;">
-          </div>
-          {% endif %}
-
-          <div class="card">
-            <h3>お知らせ</h3>
-            {% for a in announcements[:3] %}
-              <p><strong>{{ a['title'] }}</strong>（{{ a['created_at'] }}）<br>{{ a['body'] }}</p>
-            {% endfor %}
-          </div>
+        <div class="slider-dots" id="sliderDots">
+          {% for s in slides %}
+          <button
+            type="button"
+            class="dot-btn {% if loop.index0 == 0 %}active{% endif %}"
+            aria-label="スライド{{ loop.index }}"
+            onclick="goToSlide({{ loop.index0 }})"
+          ></button>
+          {% endfor %}
         </div>
-        <div class="bottom-nav">
-          <a href="/" class="active">ユーザー画面</a>
-          <a href="/zukan">図鑑</a>
-          <a href="/exchange">交換</a>
-        </div>
-        """,
-        user=user,
-        gift_summary=gift_summary,
-        sched_img=sched_img,
-        announcements=announcements,
-    )
+      </div>
+    </div>
 
+    <div class="spin-actions">
+      <button type="button" class="spin-btn" onclick="spinGacha(1)">1回まわす<br>100p</button>
+      <button type="button" class="spin-btn" onclick="spinGacha(11)">11回まわす<br>1000p</button>
+    </div>
 
-@app.route("/login_pin", methods=["POST"])
-def login_pin():
-    pin = (request.form.get("pin") or "").strip()
-    rows = sb_select("users", {"pin": f"eq.{pin}", "limit": 1})
-    if not rows:
-        return "PIN番号が見つかりません。<a href='/'>戻る</a>", 400
-    resp = make_response(redirect(url_for("index")))
-    resp.set_cookie("gacha_user_token", rows[0]["token"], max_age=60 * 60 * 24 * 365)
-    return resp
+    <div class="result-box" id="resultBox" style="display:none;">
+      <div id="resultTitle" style="font-size:14px;font-weight:800;"></div>
+      <div class="result-list" id="resultList"></div>
+    </div>
+  </div>
 
+  <nav class="bottom-nav" aria-label="下部ナビゲーション">
+    <a class="nav-item" href="{{ url_for('ticket_page') }}" aria-label="チケット">&#127915;</a>
+    <a class="nav-item" href="{{ url_for('collection_page') }}" aria-label="図鑑">&#128214;</a>
+    <a class="nav-item" href="{{ url_for('index') }}" aria-label="ホーム">&#8962;</a>
+  </nav>
+"""
+    + THEME_DRAWER_AND_SCRIPT
+    + """
+  <script>
+    const SLIDES_DATA = {{ slides | tojson }};
+    let currentSlide = 0;
 
-@app.route("/draw", methods=["POST"])
-def draw():
-    mode = request.form.get("mode", "1")
-    times, cost = (11, 1000) if mode == "11" else (1, 100)
+    function updateSliderUI() {
+      if (!SLIDES_DATA || SLIDES_DATA.length === 0) return;
+      const total = SLIDES_DATA.length;
+      currentSlide = ((currentSlide % total) + total) % total;
 
-    user = get_current_user()
-    if not user:
-        return redirect(url_for("index"))
+      const track = document.getElementById("sliderTrack");
+      if (track) {
+        track.style.transform = `translateX(-${currentSlide * 100}%)`;
+      }
 
-    gifts = sb_select("gift_logs", {"user_id": f"eq.{user['id']}", "order": "id.desc", "limit": 10})
-    gift_summary = "、".join([f"{g['gift_name']}({g['points']}pt)" for g in gifts]) if gifts else "まだギフト履歴なし"
-
-    if int(user["points"]) < cost:
-        return render_template_string(
-            BASE_STYLE + """
-            <div class="top-gift-bar"><div><strong>{{ user['name'] }}</strong> さんの投げたギフト: {{ gift_summary }}</div><div>保有: <strong>{{ user['points'] }}p</strong></div></div>
-            <div class="container"><div class="card"><p style="color:#ff4757;font-weight:bold;">ポイントが足りません（必要: {{ cost }}p / 保有: {{ user['points'] }}p）</p><a class="btn" href="/">ガチャ画面へ戻る</a></div></div>
-            <div class="bottom-nav"><a href="/" class="active">ユーザー画面</a><a href="/zukan">図鑑</a><a href="/exchange">交換</a></div>
-            """,
-            user=user,
-            gift_summary=gift_summary,
-            cost=cost,
-        )
-
-    results, err_msg = run_gacha_draws(user, times, cost)
-    updated_user = sb_select("users", {"id": f"eq.{user['id']}", "limit": 1})[0]
-
-    return render_template_string(
-        BASE_STYLE + """
-        <div class="top-gift-bar"><div><strong>{{ user['name'] }}</strong> さんの投げたギフト: {{ gift_summary }}</div><div>保有: <strong>{{ user['points'] }}p</strong></div></div>
-        <div class="container">
-          <div class="card">
-            <h2>ガチャ結果（{{ times }}連）</h2>
-            <p>残りポイント: <strong>{{ user['points'] }}p</strong></p>
-            {% if err_msg %}<p style="color:#ff4757;">{{ err_msg }}</p>{% endif %}
-            <ul>
-              {% for r in results %}
-                <li><strong>[{{ r['tier'] }}]</strong> {{ r['name'] }} — {{ r['description'] }}</li>
-              {% endfor %}
-            </ul>
-            <a class="btn" href="/">もう一度ガチャ画面へ</a>
-          </div>
-        </div>
-        <div class="bottom-nav"><a href="/" class="active">ユーザー画面</a><a href="/zukan">図鑑</a><a href="/exchange">交換</a></div>
-        """,
-        user=updated_user,
-        gift_summary=gift_summary,
-        times=times,
-        results=results,
-        err_msg=err_msg,
-    )
-
-
-@app.route("/zukan")
-def zukan():
-    user = get_current_user()
-    if not user:
-        return redirect(url_for("index"))
-
-    gifts = sb_select("gift_logs", {"user_id": f"eq.{user['id']}", "order": "id.desc", "limit": 5})
-    gift_summary = "、".join([f"{g['gift_name']}({g['points']}pt)" for g in gifts]) if gifts else "まだギフト履歴なし"
-
-    items = sb_select("gacha_items", {"order": "id.asc"})
-    inv = sb_select("user_inventory", {"user_id": f"eq.{user['id']}"})
-    inv_map = {int(r["item_id"]): int(r["count"]) for r in inv}
-
-    rows = [{**gi, "owned": inv_map.get(int(gi["id"]), 0)} for gi in items]
-
-    return render_template_string(
-        BASE_STYLE + """
-        <div class="top-gift-bar"><div><strong>{{ user['name'] }}</strong> さんのギフト: {{ gift_summary }}</div><div>{{ user['points'] }}p</div></div>
-        <div class="container">
-          <div class="card">
-            <h2>図鑑（{{ user['name'] }}）</h2>
-            <table>
-              <tr><th>アイテム</th><th>区分</th><th>所持数</th><th>説明</th></tr>
-              {% for r in rows %}
-                <tr>
-                  <td>{{ r['name'] if r['owned'] > 0 else '？？？' }}</td>
-                  <td>{{ r['tier'] }}</td>
-                  <td>{{ r['owned'] }}</td>
-                  <td>{{ r['description'] if r['owned'] > 0 else '未獲得' }}</td>
-                </tr>
-              {% endfor %}
-            </table>
-          </div>
-        </div>
-        <div class="bottom-nav"><a href="/">ユーザー画面</a><a href="/zukan" class="active">図鑑</a><a href="/exchange">交換</a></div>
-        """,
-        user=user,
-        gift_summary=gift_summary,
-        rows=rows,
-    )
-
-
-@app.route("/exchange", methods=["GET", "POST"])
-def exchange():
-    user = get_current_user()
-    if not user:
-        return redirect(url_for("index"))
-
-    msg = ""
-    if request.method == "POST":
-        action = request.form.get("action")
-        if action == "save_gmail":
-            g_addr = (request.form.get("user_gmail") or "").strip()
-            notify = True if request.form.get("email_notify") == "1" else False
-            sb_patch("users", {"id": f"eq.{user['id']}"}, {"user_gmail": g_addr, "email_notify": notify})
-            user = sb_select("users", {"id": f"eq.{user['id']}", "limit": 1})[0]
-            msg = "Gmail通知設定を保存しました。"
-        elif action == "trade_item":
-            item_id = int(request.form.get("item_id", "0"))
-            it_rows = sb_select("gacha_items", {"id": f"eq.{item_id}", "limit": 1})
-            inv_rows_u = sb_select("user_inventory", {"user_id": f"eq.{user['id']}", "item_id": f"eq.{item_id}", "limit": 1})
-            owned = int(inv_rows_u[0]["count"]) if inv_rows_u else 0
-            cost_cnt = max(1, int(it_rows[0]["exchange_cost"])) if it_rows else 3
-            if it_rows and owned >= cost_cnt:
-                add_inventory_count(int(user["id"]), item_id, -cost_cnt)
-                sb_patch("users", {"id": f"eq.{user['id']}"}, {"points": int(user["points"]) + 100})
-                user = sb_select("users", {"id": f"eq.{user['id']}", "limit": 1})[0]
-                msg = f"「{it_rows[0]['name']}」を{cost_cnt}個交換して +100p 獲得しました！"
-            else:
-                msg = "交換に必要な所持数が足りません。"
-
-    items = sb_select("gacha_items", {"order": "id.asc"})
-    inv = sb_select("user_inventory", {"user_id": f"eq.{user['id']}"})
-    inv_map = {int(r["item_id"]): int(r["count"]) for r in inv}
-    inv_rows = [{**gi, "owned": inv_map.get(int(gi["id"]), 0)} for gi in items]
-
-    return render_template_string(
-        BASE_STYLE + """
-        <div class="top-gift-bar"><div><strong>{{ user['name'] }}</strong>（PIN: {{ user['pin'] }}）</div><div>{{ user['points'] }}p</div></div>
-        <div class="container">
-          {% if msg %}<div class="card"><strong>{{ msg }}</strong></div>{% endif %}
-          <div class="card">
-            <h2>交換（アイテム→ポイント交換＆通知Gmail設定）</h2>
-            <p>指定個数を消費して +100p に交換できます（仮仕様：後から調整可能）。</p>
-            <table>
-              <tr><th>対象</th><th>所持</th><th>必要数</th><th>操作</th></tr>
-              {% for r in inv_rows %}
-                <tr>
-                  <td>{{ r['name'] }}</td>
-                  <td>{{ r['owned'] }}</td>
-                  <td>{{ r['exchange_cost'] }}</td>
-                  <td>
-                    <form method="post" style="margin:0;">
-                      <input type="hidden" name="action" value="trade_item">
-                      <input type="hidden" name="item_id" value="{{ r['id'] }}">
-                      <button class="btn" type="submit">交換</button>
-                    </form>
-                  </td>
-                </tr>
-              {% endfor %}
-            </table>
-          </div>
-
-          <div class="card">
-            <h3>あなたの通知用Gmail設定</h3>
-            <form method="post">
-              <input type="hidden" name="action" value="save_gmail">
-              <label>Gmailアドレス</label>
-              <input type="email" name="user_gmail" value="{{ user['user_gmail'] }}" placeholder="example@gmail.com">
-              <label><input type="checkbox" name="email_notify" value="1" {% if user['email_notify'] %}checked{% endif %} style="width:auto;"> 当選時メール通知を受け取る</label><br><br>
-              <button class="btn" type="submit">Gmail設定を保存</button>
-            </form>
-          </div>
-        </div>
-        <div class="bottom-nav"><a href="/">ユーザー画面</a><a href="/zukan">図鑑</a><a href="/exchange" class="active">交換</a></div>
-        """,
-        user=user,
-        inv_rows=inv_rows,
-        msg=msg,
-    )
-
-
-@app.route("/admin", methods=["GET", "POST"])
-def admin():
-    pass_ok = request.cookies.get("gacha_admin_auth") == "1"
-    if request.method == "POST" and request.form.get("action") == "admin_login":
-        if request.form.get("password") == ADMIN_PASS:
-            resp = make_response(redirect(url_for("admin")))
-            resp.set_cookie("gacha_admin_auth", "1", max_age=60 * 60 * 24 * 7)
-            return resp
-        return "パスワードが違います。<a href='/admin'>戻る</a>", 403
-
-    if not pass_ok:
-        return render_template_string(
-            BASE_STYLE + """
-            <div class="container"><div class="card">
-              <h2>管理者ログイン</h2>
-              <form method="post">
-                <input type="hidden" name="action" value="admin_login">
-                <label>管理者パスワード</label>
-                <input type="password" name="password" required>
-                <button class="btn" type="submit">ログイン</button>
-              </form>
-            </div></div>
-            """
-        )
-
-    msg = ""
-    if request.method == "POST":
-        act = request.form.get("action")
-        if act == "add_user":
-            uname = (request.form.get("name") or "").strip()
-            pts = int(request.form.get("points") or "1000")
-            memo = (request.form.get("memo") or "").strip()
-            if uname:
-                pin = generate_unique_pin()
-                token = secrets.token_urlsafe(12)
-                now_s = datetime.now().strftime("%Y-%m-%d %H:%M")
-                sb_insert(
-                    "users",
-                    {
-                        "name": uname,
-                        "pin": pin,
-                        "token": token,
-                        "points": pts,
-                        "user_gmail": "",
-                        "email_notify": True,
-                        "memo": memo,
-                        "join_log": f"作成: {now_s}",
-                    },
-                )
-                msg = f"ユーザー「{uname}」を作成しました（PIN: {pin}）。"
-        elif act == "update_user":
-            uid = int(request.form.get("user_id"))
-            pts = int(request.form.get("points") or "0")
-            memo = request.form.get("memo") or ""
-            sb_patch("users", {"id": f"eq.{uid}"}, {"points": pts, "memo": memo})
-            msg = "ユーザー情報を更新しました。"
-        elif act == "add_gift_log":
-            uid = int(request.form.get("user_id"))
-            gname = (request.form.get("gift_name") or "ギフト").strip()
-            gpts = int(request.form.get("gift_points") or "10")
-            sb_insert("gift_logs", {"user_id": uid, "gift_name": gname, "points": gpts})
-            u_rows = sb_select("users", {"id": f"eq.{uid}", "limit": 1})
-            if u_rows:
-                sb_patch("users", {"id": f"eq.{uid}"}, {"points": int(u_rows[0]["points"]) + gpts})
-            msg = f"ギフト履歴「{gname}（+{gpts}p）」を反映しました。"
-        elif act == "save_admin_gmail":
-            set_setting("admin_gmail", (request.form.get("admin_gmail") or "").strip())
-            msg = "管理者Gmailを保存しました。"
-        elif act == "add_announcement":
-            title = (request.form.get("title") or "").strip()
-            body = (request.form.get("body") or "").strip()
-            if title and body:
-                sb_insert("announcements", {"title": title, "body": body})
-                msg = "お知らせを追加しました。"
-        elif act == "save_schedule_url":
-            s_url = (request.form.get("schedule_image_url") or "").strip()
-            set_setting("schedule_image_url", s_url)
-            msg = "配信スケジュール画像URLを保存しました。"
-        elif act == "add_item":
-            iname = (request.form.get("item_name") or "").strip()
-            tier = request.form.get("tier") or "normal"
-            weight = int(request.form.get("weight") or "10")
-            desc = (request.form.get("description") or "").strip()
-            if iname:
-                sb_insert(
-                    "gacha_items",
-                    {"name": iname, "tier": tier, "weight": weight, "description": desc, "exchange_cost": 3},
-                )
-                msg = f"ガチャ項目「{iname}」を追加しました。"
-
-    users = sb_select("users", {"order": "id.asc"})
-    user_name_map = {int(u["id"]): u["name"] for u in users}
-    gifts_raw = sb_select("gift_logs", {"order": "id.desc", "limit": 20})
-    gifts = [{**g, "user_name": user_name_map.get(int(g["user_id"]), "不明")} for g in gifts_raw]
-    items = sb_select("gacha_items", {"order": "id.asc"})
-    admin_gmail = get_setting("admin_gmail")
-    sched_img = get_setting("schedule_image_url")
-    host_base = request.host_url.rstrip("/")
-
-    return render_template_string(
-        BASE_STYLE + """
-        <div class="top-gift-bar"><div><strong>管理者画面</strong></div><div><a href="/" style="color:#70a1ff;">ユーザー画面へ</a></div></div>
-        <div class="container">
-          {% if msg %}<div class="card"><strong>{{ msg }}</strong></div>{% endif %}
-
-          <div class="card">
-            <h3>あたり通知用 管理者Gmail設定</h3>
-            <form method="post">
-              <input type="hidden" name="action" value="save_admin_gmail">
-              <input type="email" name="admin_gmail" value="{{ admin_gmail }}" placeholder="admin@gmail.com">
-              <button class="btn" type="submit">管理者Gmail保存</button>
-            </form>
-          </div>
-
-          <div class="card">
-            <h3>ユーザー追加（重複なしPIN・専用URL自動発行）</h3>
-            <form method="post">
-              <input type="hidden" name="action" value="add_user">
-              <label>名前</label><input type="text" name="name" required>
-              <label>初期ポイント</label><input type="number" name="points" value="1000">
-              <label>メモ</label><input type="text" name="memo">
-              <button class="btn" type="submit">ユーザー登録</button>
-            </form>
-          </div>
-
-          <div class="card">
-            <h3>ユーザー一覧・メモ・ポイント管理</h3>
-            {% for u in users %}
-              <form method="post" style="border-bottom:1px solid #eee;padding-bottom:10px;margin-bottom:10px;">
-                <input type="hidden" name="action" value="update_user">
-                <input type="hidden" name="user_id" value="{{ u['id'] }}">
-                <p><strong>{{ u['name'] }}</strong> | PIN: <code>{{ u['pin'] }}</code> | Gmail: {{ u['user_gmail'] or '未設定' }}<br>
-                専用URL: <a href="{{ host_base }}/?token={{ u['token'] }}">{{ host_base }}/?token={{ u['token'] }}</a><br>
-                入室記録: {{ u['join_log'] }}</p>
-                <label>ポイント</label><input type="number" name="points" value="{{ u['points'] }}">
-                <label>管理者メモ</label><input type="text" name="memo" value="{{ u['memo'] }}">
-                <button class="btn" type="submit">保存</button>
-              </form>
-            {% endfor %}
-          </div>
-
-          <div class="card">
-            <h3>ギフト履歴反映（ヨヨ連携テスト／手動反映）</h3>
-            <form method="post">
-              <input type="hidden" name="action" value="add_gift_log">
-              <label>ユーザー</label>
-              <select name="user_id">
-                {% for u in users %}<option value="{{ u['id'] }}">{{ u['name'] }}</option>{% endfor %}
-              </select>
-              <label>ギフト名</label><input type="text" name="gift_name" placeholder="例: 花束">
-              <label>ポイント</label><input type="number" name="gift_points" value="500">
-              <button class="btn" type="submit">ギフト反映</button>
-            </form>
-            <table>
-              <tr><th>日時</th><th>ユーザー</th><th>ギフト</th><th>pt</th></tr>
-              {% for g in gifts %}
-                <tr><td>{{ g['created_at'] }}</td><td>{{ g['user_name'] }}</td><td>{{ g['gift_name'] }}</td><td>{{ g['points'] }}</td></tr>
-              {% endfor %}
-            </table>
-          </div>
-
-          <div class="card">
-            <h3>お知らせ登録</h3>
-            <form method="post">
-              <input type="hidden" name="action" value="add_announcement">
-              <label>タイトル</label><input type="text" name="title" required>
-              <label>本文</label><textarea name="body" rows="2" required></textarea>
-              <button class="btn" type="submit">お知らせ公開</button>
-            </form>
-          </div>
-
-          <div class="card">
-            <h3>配信スケジュール画像URL登録</h3>
-            <form method="post">
-              <input type="hidden" name="action" value="save_schedule_url">
-              <label>画像URL（例：Supabase Storageの公開URLなど）</label>
-              <input type="text" name="schedule_image_url" value="{{ sched_img }}" placeholder="https://...">
-              <button class="btn" type="submit">スケジュールURL保存</button>
-            </form>
-          </div>
-
-          <div class="card">
-            <h3>ガチャラインナップ・確率（重み）・ハズレ設定</h3>
-            <form method="post">
-              <input type="hidden" name="action" value="add_item">
-              <label>景品名</label><input type="text" name="item_name" required>
-              <label>区分</label>
-              <select name="tier">
-                <option value="hit">あたり（管理者Gmail通知あり）</option>
-                <option value="normal">通常</option>
-                <option value="miss">ハズレ</option>
-              </select>
-              <label>排出重み（数値が大きいほど出やすい）</label><input type="number" name="weight" value="10">
-              <label>説明</label><input type="text" name="description">
-              <button class="btn" type="submit">景品を追加</button>
-            </form>
-            <table>
-              <tr><th>名前</th><th>区分</th><th>重み</th><th>説明</th></tr>
-              {% for it in items %}
-                <tr><td>{{ it['name'] }}</td><td>{{ it['tier'] }}</td><td>{{ it['weight'] }}</td><td>{{ it['description'] }}</td></tr>
-              {% endfor %}
-            </table>
-          </div>
-        </div>
-        """,
-        msg=msg,
-        admin_gmail=admin_gmail,
-        users=users,
-        gifts=gifts,
-        items=items,
-        sched_img=sched_img,
-        host_base=host_base,
-    )
-
-
-if __name__ == "__main__":
-    init_seed_data()
-    app.run(host="0.0.0.0", port=5050, debug=True)
+      const badge = document.getElementById("pickupPeriodBadge");
+      if (badge) {
+        badge.innerHTML = `ピックアップ期間<br>${SLIDES_DATA[currentSlide].period}`;
+      }
