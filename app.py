@@ -1,18 +1,19 @@
-import os
-import random
-import hashlib
 from datetime import datetime, timedelta
 from functools import wraps
-import requests
+import hashlib
+import json
+import os
+import random
 from flask import (
     Flask,
-    request,
-    redirect,
-    url_for,
-    session,
-    render_template_string,
     jsonify,
+    redirect,
+    render_template_string,
+    request,
+    session,
+    url_for,
 )
+import requests
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "yoyo-gatya-secret-key-2026")
@@ -21,6 +22,7 @@ app.permanent_session_lifetime = timedelta(days=180)
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
 ADMIN_PASS = os.environ.get("ADMIN_PASS", "miwa-admin")
+SYNC_TOKEN = os.environ.get("SYNC_TOKEN", "yoyo-sync-secret-2026")
 
 DEFAULT_SLIDES = [
     {
@@ -160,6 +162,37 @@ def save_app_setting(key: str, value: str):
         sb_post("app_settings", {"key": key, "value": value})
 
 
+def get_synced_yoyo_state():
+    if sb_configured():
+        rows = sb_get("app_settings", {"key": "eq.yoyo_synced_state", "select": "*"})
+        if rows and rows[0].get("value"):
+            try:
+                return json.loads(rows[0]["value"])
+            except Exception:
+                pass
+    return session.get(
+        "yoyo_synced_state",
+        {
+            "known_users": [],
+            "user_points": {},
+            "user_registered_dates": {},
+            "recent_memories": [],
+            "synced_at": "",
+        },
+    )
+
+
+def save_synced_yoyo_state(state_obj: dict):
+    session["yoyo_synced_state"] = state_obj
+    if sb_configured():
+        serialized = json.dumps(state_obj, ensure_ascii=False)
+        existing = sb_get("app_settings", {"key": "eq.yoyo_synced_state", "select": "*"})
+        if existing:
+            sb_patch("app_settings", "key", "yoyo_synced_state", {"value": serialized})
+        else:
+            sb_post("app_settings", {"key": "yoyo_synced_state", "value": serialized})
+
+
 def get_slides():
     st = get_app_settings()
     return [
@@ -187,7 +220,71 @@ def lookup_login_code(code: str):
     rows = sb_get("point_codes", {"code": f"eq.{clean}", "select": "*"})
     if rows and len(rows) > 0:
         return rows[0]
+    local_codes = session.get("point_codes", {})
+    if clean in local_codes:
+        return local_codes[clean]
     return None
+
+
+def record_gift_memory(
+    target_username: str,
+    login_code: str,
+    gift_name: str,
+    points_add: int,
+    tickets_add: int,
+    note: str = "",
+):
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    memory_entry = {
+        "username": target_username,
+        "login_code": login_code,
+        "gift_name": gift_name or "ギフト記録",
+        "points": int(points_add),
+        "tickets": int(tickets_add),
+        "note": note,
+        "recorded_at": now_str,
+    }
+    mem_list = list(session.get("gift_memories", []))
+    mem_list.insert(0, memory_entry)
+    session["gift_memories"] = mem_list[:100]
+
+    if sb_configured():
+        sb_post(
+            "gift_logs",
+            {
+                "gift_name": memory_entry["gift_name"],
+                "points": int(points_add),
+            },
+        )
+
+    matched_username = target_username
+    if not matched_username and login_code:
+        code_row = lookup_login_code(login_code)
+        if code_row and code_row.get("username"):
+            matched_username = code_row.get("username")
+
+    if matched_username:
+        rows = sb_get("users", {"username": f"eq.{matched_username}", "select": "*"})
+        if rows:
+            cur = rows[0]
+            new_p = int(cur.get("points", 0) or 0) + int(points_add)
+            new_t = int(cur.get("tickets", 0) or 0) + int(tickets_add)
+            new_m = int(cur.get("monthly_points", 0) or 0) + max(0, int(points_add))
+            sb_patch(
+                "users",
+                "username",
+                matched_username,
+                {"points": new_p, "tickets": new_t, "monthly_points": new_m},
+            )
+        current_u = get_current_user()
+        if current_u and current_u.get("username") == matched_username:
+            current_u["points"] = int(current_u.get("points", 0) or 0) + int(points_add)
+            current_u["tickets"] = int(current_u.get("tickets", 0) or 0) + int(tickets_add)
+            current_u["total_points"] = int(current_u.get("total_points", 0) or 0) + max(0, int(points_add))
+            gifts = list(current_u.get("gifts") or [])
+            gifts.insert(0, memory_entry)
+            current_u["gifts"] = gifts[:50]
+            save_user_data(current_u)
 
 
 def get_current_user():
@@ -207,6 +304,7 @@ def get_current_user():
         u.setdefault("icon_url", session.get("icon_url", ""))
         u.setdefault("collection", [])
         u.setdefault("history", [])
+        u.setdefault("gifts", session.get("fb_gifts", []))
         return u
 
     pts = int(session.get("fb_points", 0))
@@ -220,6 +318,7 @@ def get_current_user():
         "icon_url": session.get("icon_url", ""),
         "collection": session.get("fb_collection", []),
         "history": session.get("fb_history", []),
+        "gifts": session.get("fb_gifts", []),
     }
 
 
@@ -233,6 +332,7 @@ def save_user_data(user_obj: dict):
     session["fb_total_points"] = int(user_obj.get("total_points", 0))
     session["fb_collection"] = user_obj.get("collection", [])
     session["fb_history"] = user_obj.get("history", [])
+    session["fb_gifts"] = user_obj.get("gifts", [])
 
     if sb_configured():
         sb_patch(
@@ -894,6 +994,37 @@ def render_shell(user, page_title, content_html, active_bottom="", extra_script=
     )
 
 
+@app.route("/api/sync_points", methods=["POST"])
+def api_sync_points():
+    data = request.get_json(silent=True) or {}
+    if data.get("token") != SYNC_TOKEN:
+        return jsonify({"error": "invalid token"}), 403
+
+    clean_pts = {}
+    for uname, pt in (data.get("user_points") or {}).items():
+        try:
+            clean_pts[str(uname)] = max(0, int(pt))
+        except Exception:
+            clean_pts[str(uname)] = 0
+
+    state_obj = {
+        "known_users": list(data.get("known_users") or []),
+        "user_points": clean_pts,
+        "user_registered_dates": dict(data.get("user_registered_dates") or {}),
+        "recent_memories": list(data.get("recent_memories") or [])[-30:],
+        "synced_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    save_synced_yoyo_state(state_obj)
+
+    current_u = get_current_user()
+    if current_u and current_u.get("username") in clean_pts:
+        current_u["points"] = clean_pts[current_u["username"]]
+        current_u["total_points"] = max(int(current_u.get("total_points", 0) or 0), clean_pts[current_u["username"]])
+        save_user_data(current_u)
+
+    return jsonify({"status": "ok", "user_count": len(clean_pts), "synced_at": state_obj["synced_at"]})
+
+
 @app.route("/")
 def index():
     user = get_current_user()
@@ -926,7 +1057,7 @@ def index():
     """
     extra_js = """
     <script>
-      const SLIDES = """ + str(slides).replace("'", '"') + """;
+      const SLIDES = """ + json.dumps(slides, ensure_ascii=False) + """;
       let slideIdx = 0;
 
       function renderSlide() {
@@ -986,17 +1117,6 @@ def setup_user():
             linked_points = int(code_row.get("points", 0)) if code_row else 0
             linked_tickets = int(code_row.get("tickets", 0)) if code_row else 0
 
-            user_obj = {
-                "username": username,
-                "pw_hash": hash_pw(password),
-                "login_code": login_code,
-                "points": linked_points,
-                "tickets": linked_tickets,
-                "total_points": linked_points,
-                "icon_url": "",
-                "collection": [],
-                "history": [],
-            }
             session.permanent = True
             session["user"] = username
             session["pw_plain_hint"] = password
@@ -1052,7 +1172,7 @@ def setup_user():
       <input type="text" name="login_code" class="input-box" placeholder="ログインコードを入力してください！" />
 
       <div style="text-align:center;font-size:12px;font-weight:800;margin-top:8px;">↓よくわからないときはこちらから↓</div>
-      <a href="{url_for("contact_page")}" style="display:block;width:70%;margin:6px auto 0;background:#ffffff;color:#2563eb;text-align:center;padding:10px;border-radius:12px;font-weight:900;text-decoration:none;">
+      <a href="{url_for('contact_page')}" style="display:block;width:70%;margin:6px auto 0;background:#ffffff;color:#2563eb;text-align:center;padding:10px;border-radius:12px;font-weight:900;text-decoration:none;">
         お問い合わせ
       </a>
 
@@ -1255,10 +1375,8 @@ def ticket_page():
         ]
     )
 
-    html = (
-        f"{' <div style=\"background:#fef08a;color:#090d16;padding:10px;border-radius:10px;font-weight:800;margin-bottom:12px;\">' + msg + '</div>' if msg else ''}"
-        f"{popup_html}{cards}"
-    )
+    msg_banner = f"<div style='background:#fef08a;color:#090d16;padding:10px;border-radius:10px;font-weight:800;margin-bottom:12px;'>{msg}</div>" if msg else ""
+    html = f"{msg_banner}{popup_html}{cards}"
     return render_shell(user, "チケット交換", html, active_bottom="ticket")
 
 
@@ -1401,27 +1519,21 @@ def admin_dashboard():
     user = get_current_user()
     msg = ""
     st = get_app_settings()
+    synced = get_synced_yoyo_state()
 
     if request.method == "POST":
         action = request.form.get("action", "")
         if action == "grant_points":
             target = (request.form.get("target_user") or "").strip()
+            login_code = (request.form.get("login_code") or "").strip()
+            gift_name = (request.form.get("gift_name") or "ギフト記録").strip()
+            note = (request.form.get("note") or "").strip()
             pts = int(request.form.get("add_points") or 0)
             tix = int(request.form.get("add_tickets") or 0)
-            if target:
-                rows = sb_get("users", {"username": f"eq.{target}", "select": "*"})
-                if rows:
-                    cur = rows[0]
-                    new_p = int(cur.get("points", 0) or 0) + pts
-                    new_t = int(cur.get("tickets", 0) or 0) + tix
-                    new_m = int(cur.get("monthly_points", 0) or 0) + max(0, pts)
-                    sb_patch("users", "username", target, {"points": new_p, "tickets": new_t, "monthly_points": new_m})
-                if user and user.get("username") == target:
-                    user["points"] = int(user.get("points", 0)) + pts
-                    user["tickets"] = int(user.get("tickets", 0)) + tix
-                    user["total_points"] = int(user.get("total_points", 0)) + max(0, pts)
-                    save_user_data(user)
-                msg = f"{target} に {pts}p / {tix}枚 を反映しました。"
+            if target or login_code:
+                record_gift_memory(target, login_code, gift_name, pts, tix, note)
+                user = get_current_user()
+                msg = f"ギフト記憶「{gift_name}」を保存し、{target or login_code} に {pts}p / {tix}枚 を紐づけ反映しました。"
 
         elif action == "save_settings":
             save_app_setting("loading_gif_url", (request.form.get("loading_gif_url") or "").strip())
@@ -1430,19 +1542,48 @@ def admin_dashboard():
             st = get_app_settings()
             msg = "ローディングGIFとピックアップ期間を保存しました。"
 
+    recent_memories = list(session.get("gift_memories", []))[:10]
+    mem_html = "".join(
+        [
+            f"<div style='font-size:12px;font-weight:800;padding:6px 0;border-bottom:1px solid rgba(0,0,0,0.1);'>"
+            f"[{m['recorded_at']}] 宛先: {m['username'] or '-'} / コード: {m['login_code'] or '-'} / {m['gift_name']} (+{m['points']}p, +{m['tickets']}枚)"
+            f"</div>"
+            for m in recent_memories
+        ]
+    ) or "<div style='font-size:12px;opacity:0.75;'>まだギフト記憶はありません。</div>"
+
+    synced_pts = synced.get("user_points") or {}
+    synced_rows = "".join(
+        [f"<div style='font-size:12px;font-weight:800;padding:3px 0;'>{u}: {pt}pt</div>" for u, pt in synced_pts.items()]
+    ) or "<div style='font-size:12px;opacity:0.75;'>まだ同期データはありません。</div>"
+
     html = f"""
     {"<div style='background:#fef08a;color:#090d16;padding:10px;border-radius:10px;font-weight:800;margin-bottom:12px;'>" + msg + "</div>" if msg else ""}
 
+    <div class="blue-frame" style="margin-bottom:16px;">
+      <div style="font-size:16px;font-weight:900;margin-bottom:4px;">ヨヨ同期ポイント状態</div>
+      <div style="font-size:12px;font-weight:800;margin-bottom:6px;">最終同期: {synced.get("synced_at") or "未同期"}</div>
+      {synced_rows}
+    </div>
+
     <form method="post" class="blue-frame" style="margin-bottom:16px;">
       <input type="hidden" name="action" value="grant_points" />
-      <div style="font-size:18px;font-weight:900;margin-bottom:8px;">ユーザーポイント・チケット付与</div>
-      <input type="text" name="target_user" class="input-box" placeholder="対象ユーザー名" required />
+      <div style="font-size:18px;font-weight:900;margin-bottom:8px;">ヨヨのギフト記憶・ポイント紐づけ反映</div>
+      <input type="text" name="target_user" class="input-box" placeholder="対象ユーザー名（例: yoyo_fan）" />
+      <input type="text" name="login_code" class="input-box" placeholder="紐づけるログインコード（任意）" />
+      <input type="text" name="gift_name" class="input-box" placeholder="ギフト名・記録メモ（例: 配信ギフトA）" />
+      <input type="text" name="note" class="input-box" placeholder="備考メモ（任意）" />
       <input type="number" name="add_points" class="input-box" value="1000" />
       <input type="number" name="add_tickets" class="input-box" value="1" />
       <button type="submit" style="width:100%;background:#1d4ed8;color:#ffffff;border:none;border-radius:12px;padding:12px;font-size:15px;font-weight:900;cursor:pointer;">
-        付与する
+        ギフト記憶を保存して紐づけ反映
       </button>
     </form>
+
+    <div class="blue-frame" style="margin-bottom:16px;">
+      <div style="font-size:16px;font-weight:900;margin-bottom:6px;">直近のギフト記憶ログ</div>
+      {mem_html}
+    </div>
 
     <form method="post" class="blue-frame">
       <input type="hidden" name="action" value="save_settings" />
