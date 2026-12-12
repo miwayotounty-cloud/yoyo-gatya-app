@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import random
+import string
 from flask import (
     Flask,
     jsonify,
@@ -193,6 +194,76 @@ def save_synced_yoyo_state(state_obj: dict):
             sb_post("app_settings", {"key": "yoyo_synced_state", "value": serialized})
 
 
+def get_issued_codes():
+    if sb_configured():
+        rows = sb_get("app_settings", {"key": "eq.issued_login_codes", "select": "*"})
+        if rows and rows[0].get("value"):
+            try:
+                parsed = json.loads(rows[0]["value"])
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                pass
+    local_codes = session.get("issued_login_codes")
+    if isinstance(local_codes, dict):
+        return local_codes
+    return {}
+
+
+def save_issued_codes(codes_map: dict):
+    session["issued_login_codes"] = codes_map
+    if sb_configured():
+        serialized = json.dumps(codes_map, ensure_ascii=False)
+        existing = sb_get("app_settings", {"key": "eq.issued_login_codes", "select": "*"})
+        if existing:
+            sb_patch("app_settings", "key", "issued_login_codes", {"value": serialized})
+        else:
+            sb_post("app_settings", {"key": "issued_login_codes", "value": serialized})
+
+
+def generate_unique_code(existing_codes: dict) -> str:
+    alphabet = string.ascii_uppercase + string.digits
+    for _ in range(100):
+        suffix = "".join(random.choices(alphabet, k=6))
+        cand = f"YOYO-{suffix}"
+        if cand not in existing_codes:
+            return cand
+    return f"YOYO-{random.randint(100000, 999999)}"
+
+
+def issue_or_update_code_for_listener(listener_name: str, force_new: bool = False):
+    clean_name = (listener_name or "").strip()
+    if not clean_name:
+        return None
+    synced = get_synced_yoyo_state()
+    synced_pts = synced.get("user_points") or {}
+    pt_val = max(0, int(synced_pts.get(clean_name, 0) or 0))
+
+    codes_map = dict(get_issued_codes())
+    existing_code = None
+    for code_str, info in codes_map.items():
+        if (info or {}).get("listener_name") == clean_name:
+            existing_code = code_str
+            break
+
+    if existing_code and not force_new:
+        code_to_use = existing_code
+    else:
+        if existing_code and force_new:
+            del codes_map[existing_code]
+        code_to_use = generate_unique_code(codes_map)
+
+    codes_map[code_to_use] = {
+        "code": code_to_use,
+        "listener_name": clean_name,
+        "points": pt_val,
+        "tickets": 0,
+        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    save_issued_codes(codes_map)
+    return codes_map[code_to_use]
+
+
 def get_slides():
     st = get_app_settings()
     return [
@@ -214,9 +285,20 @@ def get_slides():
 
 
 def lookup_login_code(code: str):
-    clean = (code or "").strip()
+    clean = (code or "").strip().upper()
     if not clean:
         return None
+
+    issued = get_issued_codes()
+    if clean in issued:
+        entry = dict(issued[clean])
+        listener_name = entry.get("listener_name")
+        if listener_name:
+            synced_pts = get_synced_yoyo_state().get("user_points") or {}
+            if listener_name in synced_pts:
+                entry["points"] = max(0, int(synced_pts.get(listener_name, 0) or 0))
+        return entry
+
     rows = sb_get("point_codes", {"code": f"eq.{clean}", "select": "*"})
     if rows and len(rows) > 0:
         return rows[0]
@@ -301,6 +383,7 @@ def get_current_user():
         u.setdefault("tickets", 0)
         u.setdefault("total_points", int(u.get("points", 0) or 0))
         u.setdefault("login_code", session.get("login_code", ""))
+        u.setdefault("linked_listener", session.get("linked_listener", ""))
         u.setdefault("icon_url", session.get("icon_url", ""))
         u.setdefault("collection", [])
         u.setdefault("history", [])
@@ -312,6 +395,7 @@ def get_current_user():
         "id": uid or username,
         "username": username,
         "login_code": session.get("login_code", ""),
+        "linked_listener": session.get("linked_listener", ""),
         "points": pts,
         "tickets": int(session.get("fb_tickets", 0)),
         "total_points": int(session.get("fb_total_points", pts)),
@@ -326,6 +410,7 @@ def save_user_data(user_obj: dict):
     session.permanent = True
     session["user"] = user_obj["username"]
     session["login_code"] = user_obj.get("login_code", "")
+    session["linked_listener"] = user_obj.get("linked_listener", "")
     session["icon_url"] = user_obj.get("icon_url", "")
     session["fb_points"] = int(user_obj.get("points", 0))
     session["fb_tickets"] = int(user_obj.get("tickets", 0))
@@ -1016,11 +1101,25 @@ def api_sync_points():
     }
     save_synced_yoyo_state(state_obj)
 
+    codes_map = dict(get_issued_codes())
+    codes_changed = False
+    for code_str, info in codes_map.items():
+        lname = (info or {}).get("listener_name")
+        if lname and lname in clean_pts:
+            if info.get("points") != clean_pts[lname]:
+                info["points"] = clean_pts[lname]
+                info["updated_at"] = state_obj["synced_at"]
+                codes_changed = True
+    if codes_changed:
+        save_issued_codes(codes_map)
+
     current_u = get_current_user()
-    if current_u and current_u.get("username") in clean_pts:
-        current_u["points"] = clean_pts[current_u["username"]]
-        current_u["total_points"] = max(int(current_u.get("total_points", 0) or 0), clean_pts[current_u["username"]])
-        save_user_data(current_u)
+    if current_u:
+        target_name = current_u.get("linked_listener") or current_u.get("username")
+        if target_name in clean_pts:
+            current_u["points"] = clean_pts[target_name]
+            current_u["total_points"] = max(int(current_u.get("total_points", 0) or 0), clean_pts[target_name])
+            save_user_data(current_u)
 
     return jsonify({"status": "ok", "user_count": len(clean_pts), "synced_at": state_obj["synced_at"]})
 
@@ -1108,7 +1207,7 @@ def setup_user():
     if request.method == "POST":
         username = (request.form.get("username") or "").strip()
         password = (request.form.get("password") or "").strip()
-        login_code = (request.form.get("login_code") or "").strip()
+        login_code = (request.form.get("login_code") or "").strip().upper()
 
         if not username or not password:
             msg = "ユーザー名とパスワードを入力してください。"
@@ -1116,11 +1215,13 @@ def setup_user():
             code_row = lookup_login_code(login_code)
             linked_points = int(code_row.get("points", 0)) if code_row else 0
             linked_tickets = int(code_row.get("tickets", 0)) if code_row else 0
+            linked_listener = (code_row or {}).get("listener_name", "")
 
             session.permanent = True
             session["user"] = username
             session["pw_plain_hint"] = password
             session["login_code"] = login_code
+            session["linked_listener"] = linked_listener
             session["fb_points"] = linked_points
             session["fb_tickets"] = linked_tickets
             session["fb_total_points"] = linked_points
@@ -1133,7 +1234,7 @@ def setup_user():
                         "username",
                         username,
                         {
-                            "points": int(existing[0].get("points", 0)) + linked_points,
+                            "points": linked_points if linked_listener else int(existing[0].get("points", 0)) + linked_points,
                             "tickets": int(existing[0].get("tickets", 0)) + linked_tickets,
                         },
                     )
@@ -1169,7 +1270,7 @@ def setup_user():
       <div style="font-size:12px;font-weight:800;line-height:1.4;margin-bottom:8px;">
         これがないとポイントの反映ができません。<br>わからない人は汀にきいてね！
       </div>
-      <input type="text" name="login_code" class="input-box" placeholder="ログインコードを入力してください！" />
+      <input type="text" name="login_code" class="input-box" placeholder="例: YOYO-A1B2C3" />
 
       <div style="text-align:center;font-size:12px;font-weight:800;margin-top:8px;">↓よくわからないときはこちらから↓</div>
       <a href="{url_for('contact_page')}" style="display:block;width:70%;margin:6px auto 0;background:#ffffff;color:#2563eb;text-align:center;padding:10px;border-radius:12px;font-weight:900;text-decoration:none;">
@@ -1523,9 +1624,18 @@ def admin_dashboard():
 
     if request.method == "POST":
         action = request.form.get("action", "")
-        if action == "grant_points":
+        if action == "generate_code":
+            chosen = (request.form.get("listener_name") or request.form.get("custom_listener") or "").strip()
+            regen = request.form.get("regen_flag") == "1"
+            rec = issue_or_update_code_for_listener(chosen, force_new=regen)
+            if rec:
+                msg = f"「{rec['listener_name']}」にログインコード {rec['code']}（{rec['points']}pt）を紐づけました！"
+            else:
+                msg = "リスナー名を選択または入力してください。"
+
+        elif action == "grant_points":
             target = (request.form.get("target_user") or "").strip()
-            login_code = (request.form.get("login_code") or "").strip()
+            login_code = (request.form.get("login_code") or "").strip().upper()
             gift_name = (request.form.get("gift_name") or "ギフト記録").strip()
             note = (request.form.get("note") or "").strip()
             pts = int(request.form.get("add_points") or 0)
@@ -1542,6 +1652,22 @@ def admin_dashboard():
             st = get_app_settings()
             msg = "ローディングGIFとピックアップ期間を保存しました。"
 
+    synced_pts = synced.get("user_points") or {}
+    listener_candidates = sorted(set(list(synced.get("known_users") or []) + list(synced_pts.keys())))
+    options_html = "".join(
+        [f"<option value='{name}'>{name}（同期: {synced_pts.get(name, 0)}pt）</option>" for name in listener_candidates]
+    )
+
+    issued_codes = get_issued_codes()
+    codes_rows = "".join(
+        [
+            f"<div style='font-size:12px;font-weight:800;padding:6px 0;border-bottom:1px solid rgba(0,0,0,0.1);'>"
+            f"<b>{info.get('code')}</b> ← {info.get('listener_name')}（同期pt: {synced_pts.get(info.get('listener_name'), info.get('points', 0))}pt / 更新: {info.get('updated_at', '-')}）"
+            f"</div>"
+            for _, info in issued_codes.items()
+        ]
+    ) or "<div style='font-size:12px;opacity:0.75;'>まだ発行されたログインコードはありません。</div>"
+
     recent_memories = list(session.get("gift_memories", []))[:10]
     mem_html = "".join(
         [
@@ -1552,13 +1678,35 @@ def admin_dashboard():
         ]
     ) or "<div style='font-size:12px;opacity:0.75;'>まだギフト記憶はありません。</div>"
 
-    synced_pts = synced.get("user_points") or {}
     synced_rows = "".join(
         [f"<div style='font-size:12px;font-weight:800;padding:3px 0;'>{u}: {pt}pt</div>" for u, pt in synced_pts.items()]
     ) or "<div style='font-size:12px;opacity:0.75;'>まだ同期データはありません。</div>"
 
     html = f"""
     {"<div style='background:#fef08a;color:#090d16;padding:10px;border-radius:10px;font-weight:800;margin-bottom:12px;'>" + msg + "</div>" if msg else ""}
+
+    <form method="post" class="blue-frame" style="margin-bottom:16px;">
+      <input type="hidden" name="action" value="generate_code" />
+      <div style="font-size:18px;font-weight:900;margin-bottom:8px;">ログインコード自動生成＆紐づけ</div>
+      <div style="font-size:12px;font-weight:800;margin-bottom:6px;">同期済みリスナーから選択</div>
+      <select name="listener_name" class="input-box">
+        <option value="">-- 同期リスナーを選択 --</option>
+        {options_html}
+      </select>
+      <div style="font-size:12px;font-weight:800;margin-bottom:6px;">またはリスナー名を直接入力</div>
+      <input type="text" name="custom_listener" class="input-box" placeholder="例: しらす" />
+      <label style="display:flex;align-items:center;gap:6px;font-size:13px;font-weight:800;margin-bottom:10px;">
+        <input type="checkbox" name="regen_flag" value="1" />
+        すでに発行済みの場合は新しいコードを再生成する
+      </label>
+      <button type="submit" style="width:100%;background:#1d4ed8;color:#ffffff;border:none;border-radius:12px;padding:12px;font-size:15px;font-weight:900;cursor:pointer;">
+        ログインコードを生成・紐づけ
+      </button>
+      <div style="margin-top:12px;padding-top:10px;border-top:1px solid rgba(0,0,0,0.12);">
+        <div style="font-size:14px;font-weight:900;margin-bottom:4px;">発行済みログインコード一覧</div>
+        {codes_rows}
+      </div>
+    </form>
 
     <div class="blue-frame" style="margin-bottom:16px;">
       <div style="font-size:16px;font-weight:900;margin-bottom:4px;">ヨヨ同期ポイント状態</div>
