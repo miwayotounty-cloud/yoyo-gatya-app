@@ -1,8 +1,6 @@
 import os
-import json
 import random
 from functools import wraps
-from urllib.parse import quote
 import requests
 from flask import (
     Flask,
@@ -21,7 +19,6 @@ SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
 ADMIN_PASS = os.environ.get("ADMIN_PASS", "miwa-admin")
 
-# ピックアップガチャのスライドショーデータ（必要に応じて画像URLや期間を変更可能）
 PICKUP_SLIDES = [
     {
         "id": 1,
@@ -46,7 +43,6 @@ PICKUP_SLIDES = [
     },
 ]
 
-# デフォルトの景品データ（Supabaseテーブルが空または未設定時のフォールバック用）
 DEFAULT_PRIZES = [
     {"id": 1, "name": "SSR 限定アクスタ", "rarity": "SSR", "weight": 8, "points_value": 500},
     {"id": 2, "name": "SR ブロマイド", "rarity": "SR", "weight": 22, "points_value": 200},
@@ -943,3 +939,354 @@ INDEX_TEMPLATE = (
       if (badge) {
         badge.innerHTML = `ピックアップ期間<br>${SLIDES_DATA[currentSlide].period}`;
       }
+
+      document.querySelectorAll("[data-slide-tab]").forEach((btn, idx) => {
+        btn.classList.toggle("active", idx === currentSlide);
+      });
+
+      const dots = document.querySelectorAll("#sliderDots .dot-btn");
+      dots.forEach((dot, idx) => {
+        dot.classList.toggle("active", idx === currentSlide);
+      });
+    }
+
+    function goToSlide(idx) {
+      currentSlide = idx;
+      updateSliderUI();
+    }
+
+    function prevSlide() {
+      currentSlide -= 1;
+      updateSliderUI();
+    }
+
+    function nextSlide() {
+      currentSlide += 1;
+      updateSliderUI();
+    }
+
+    async function spinGacha(count) {
+      const box = document.getElementById("resultBox");
+      const title = document.getElementById("resultTitle");
+      const list = document.getElementById("resultList");
+
+      try {
+        const res = await fetch("/api/spin", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ count: count, pickup_id: SLIDES_DATA[currentSlide]?.id || 1 }),
+        });
+        const data = await res.json();
+        box.style.display = "block";
+        if (!res.ok) {
+          title.textContent = data.error || "ガチャを引けませんでした";
+          list.innerHTML = "";
+          return;
+        }
+
+        document.getElementById("pointsPill").textContent = `持ちポイントの数 : ${data.points}p`;
+        document.getElementById("ticketsPill").textContent = `チケットの数 : ${data.tickets}`;
+
+        title.textContent = `${SLIDES_DATA[currentSlide]?.tab_label || "ピックアップ"} ${count}回結果`;
+        list.innerHTML = (data.results || [])
+          .map((item) => `<div class="result-chip">[${item.rarity}] ${item.name}</div>`)
+          .join("");
+      } catch (err) {
+        box.style.display = "block";
+        title.textContent = "通信エラーが発生しました";
+        list.innerHTML = "";
+      }
+    }
+
+    updateSliderUI();
+  </script>
+</body>
+</html>
+"""
+)
+
+SUBPAGE_TEMPLATE = (
+    BASE_STYLE
+    + """
+<body>
+  <div class="app-shell">
+    <div class="top-bar">
+      <button type="button" class="hamburger-btn" aria-label="メニューを開く" onclick="toggleDrawer(true)">&#9776;</button>
+      <div class="status-pills">
+        <div class="status-pill">チケットの数 : {{ user.tickets if user else 0 }}</div>
+        <div class="status-pill">持ちポイントの数 : {{ user.points if user else 0 }}p</div>
+      </div>
+    </div>
+
+    <div class="panel-card">
+      <h2 style="margin:0 0 10px;font-size:17px;">{{ page_title }}</h2>
+      {% if message %}
+      <div class="flash-msg">{{ message }}</div>
+      {% endif %}
+      {{ body_html | safe }}
+    </div>
+  </div>
+
+  <nav class="bottom-nav" aria-label="下部ナビゲーション">
+    <a class="nav-item" href="{{ url_for('ticket_page') }}" aria-label="チケット">&#127915;</a>
+    <a class="nav-item" href="{{ url_for('collection_page') }}" aria-label="図鑑">&#128214;</a>
+    <a class="nav-item" href="{{ url_for('index') }}" aria-label="ホーム">&#8962;</a>
+  </nav>
+"""
+    + THEME_DRAWER_AND_SCRIPT
+    + """
+</body>
+</html>
+"""
+)
+
+
+@app.route("/")
+def index():
+    user = get_current_user()
+    if not user:
+        return redirect(url_for("login"))
+    ranking = get_ranking()
+    msg = request.args.get("msg", "")
+    return render_template_string(
+        INDEX_TEMPLATE,
+        user=user,
+        ranking=ranking,
+        slides=PICKUP_SLIDES,
+        message=msg,
+    )
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    user = get_current_user()
+    msg = ""
+    if request.method == "POST":
+        username = (request.form.get("username") or "").strip()
+        if username:
+            session["user"] = username
+            existing = sb_get("users", {"username": f"eq.{username}", "select": "*"})
+            if not existing and sb_configured():
+                sb_post(
+                    "users",
+                    {
+                        "username": username,
+                        "points": 1000,
+                        "tickets": 1,
+                        "monthly_points": 1000,
+                        "collection": [],
+                    },
+                )
+            return redirect(url_for("index"))
+        msg = "ユーザー名を入力してください。"
+
+    body_html = """
+    <form method="post">
+      <label style="display:block;font-size:13px;font-weight:700;margin-bottom:6px;">ユーザー名</label>
+      <input type="text" name="username" class="field-input" placeholder="例: yoyo_fan" required />
+      <button type="submit" class="primary-btn">ログインしてはじめる</button>
+    </form>
+    """
+    return render_template_string(
+        SUBPAGE_TEMPLATE,
+        user=user,
+        page_title="ログイン",
+        message=msg,
+        body_html=body_html,
+    )
+
+
+@app.route("/logout")
+def logout():
+    session.pop("user", None)
+    return redirect(url_for("login"))
+
+
+@app.route("/api/spin", methods=["POST"])
+def api_spin():
+    user = get_current_user()
+    if not user:
+        return jsonify({"error": "ログインしてください"}), 401
+
+    payload = request.get_json(silent=True) or {}
+    count = int(payload.get("count", 1) or 1)
+    if count not in (1, 11):
+        return jsonify({"error": "1回または11回を指定してください"}), 400
+
+    cost = 100 if count == 1 else 1000
+    current_points = int(user.get("points", 0) or 0)
+    current_tickets = int(user.get("tickets", 0) or 0)
+    current_monthly = int(user.get("monthly_points", current_points) or 0)
+    collection = list(user.get("collection") or [])
+
+    if current_points < cost:
+        return jsonify({"error": f"ポイントが足りません（必要: {cost}p / 所持: {current_points}p）"}), 400
+
+    prizes = get_prizes()
+    results = [draw_once(prizes) for _ in range(count)]
+    new_points = current_points - cost
+    new_monthly = max(current_monthly, new_points)
+    for item in results:
+        collection.append(item["name"])
+
+    update_user_state(
+        user["username"],
+        new_points,
+        current_tickets,
+        new_monthly,
+        collection,
+    )
+
+    return jsonify(
+        {
+            "points": new_points,
+            "tickets": current_tickets,
+            "results": results,
+        }
+    )
+
+
+@app.route("/tickets", methods=["GET", "POST"])
+def ticket_page():
+    user = get_current_user()
+    if not user:
+        return redirect(url_for("login"))
+
+    msg = ""
+    if request.method == "POST":
+        tickets = int(user.get("tickets", 0) or 0)
+        points = int(user.get("points", 0) or 0)
+        monthly = int(user.get("monthly_points", points) or 0)
+        collection = list(user.get("collection") or [])
+        if tickets > 0:
+            prize = draw_once(get_prizes())
+            collection.append(prize["name"])
+            update_user_state(user["username"], points, tickets - 1, monthly, collection)
+            user = get_current_user()
+            msg = f"チケットで「[{prize['rarity']}] {prize['name']}」を獲得しました！"
+        else:
+            msg = "チケットがありません。"
+
+    body_html = f"""
+    <p style="font-size:13px;margin:0 0 12px;">所持チケット: <strong>{user.get("tickets", 0)}枚</strong></p>
+    <form method="post">
+      <button type="submit" class="primary-btn">チケットを1枚使う</button>
+    </form>
+    """
+    return render_template_string(
+        SUBPAGE_TEMPLATE,
+        user=user,
+        page_title="チケット交換・使用",
+        message=msg,
+        body_html=body_html,
+    )
+
+
+@app.route("/collection")
+def collection_page():
+    user = get_current_user()
+    if not user:
+        return redirect(url_for("login"))
+
+    items = list(user.get("collection") or [])
+    if not items:
+        list_html = "<p style='font-size:13px;opacity:0.8;'>まだ獲得した景品はありません。ガチャを引いてみよう！</p>"
+    else:
+        chips = "".join([f"<span class='result-chip'>{name}</span>" for name in items])
+        list_html = f"<div class='result-list'>{chips}</div>"
+
+    return render_template_string(
+        SUBPAGE_TEMPLATE,
+        user=user,
+        page_title="獲得図鑑",
+        message="",
+        body_html=list_html,
+    )
+
+
+@app.route("/admin/login", methods=["GET", "POST"])
+def admin_login():
+    user = get_current_user()
+    msg = ""
+    if request.method == "POST":
+        pw = request.form.get("password") or ""
+        if pw == ADMIN_PASS:
+            session["is_admin"] = True
+            return redirect(url_for("admin_dashboard"))
+        msg = "管理者パスワードが違います。"
+
+    body_html = """
+    <form method="post">
+      <label style="display:block;font-size:13px;font-weight:700;margin-bottom:6px;">管理者パスワード</label>
+      <input type="password" name="password" class="field-input" required />
+      <button type="submit" class="primary-btn">管理者ログイン</button>
+    </form>
+    """
+    return render_template_string(
+        SUBPAGE_TEMPLATE,
+        user=user,
+        page_title="管理者ログイン",
+        message=msg,
+        body_html=body_html,
+    )
+
+
+@app.route("/admin", methods=["GET", "POST"])
+@admin_required
+def admin_dashboard():
+    user = get_current_user()
+    msg = ""
+    if request.method == "POST":
+        target_user = (request.form.get("target_user") or "").strip()
+        add_points = int(request.form.get("add_points") or 0)
+        add_tickets = int(request.form.get("add_tickets") or 0)
+        if target_user:
+            rows = sb_get("users", {"username": f"eq.{target_user}", "select": "*"})
+            if rows and len(rows) > 0:
+                u = rows[0]
+                new_pts = int(u.get("points", 0) or 0) + add_points
+                new_tix = int(u.get("tickets", 0) or 0) + add_tickets
+                new_mon = int(u.get("monthly_points", 0) or 0) + max(0, add_points)
+                sb_patch(
+                    "users",
+                    "username",
+                    target_user,
+                    {"points": new_pts, "tickets": new_tix, "monthly_points": new_mon},
+                )
+                msg = f"{target_user} のポイント（+{add_points}p）・チケット（+{add_tickets}枚）を更新しました。"
+            else:
+                sb_post(
+                    "users",
+                    {
+                        "username": target_user,
+                        "points": max(0, add_points),
+                        "tickets": max(0, add_tickets),
+                        "monthly_points": max(0, add_points),
+                        "collection": [],
+                    },
+                )
+                msg = f"新規ユーザー {target_user} を作成しました。"
+
+    body_html = """
+    <form method="post">
+      <label style="display:block;font-size:13px;font-weight:700;margin-bottom:4px;">対象ユーザー名</label>
+      <input type="text" name="target_user" class="field-input" required />
+      <label style="display:block;font-size:13px;font-weight:700;margin-bottom:4px;">追加ポイント</label>
+      <input type="number" name="add_points" class="field-input" value="1000" />
+      <label style="display:block;font-size:13px;font-weight:700;margin-bottom:4px;">追加チケット</label>
+      <input type="number" name="add_tickets" class="field-input" value="1" />
+      <button type="submit" class="primary-btn">反映する</button>
+    </form>
+    """
+    return render_template_string(
+        SUBPAGE_TEMPLATE,
+        user=user,
+        page_title="管理者ダッシュボード",
+        message=msg,
+        body_html=body_html,
+    )
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port, debug=True)
