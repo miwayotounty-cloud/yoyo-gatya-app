@@ -1,500 +1,299 @@
-import base64
-from datetime import datetime, timedelta
-from functools import wraps
-import hashlib
+import datetime
 import json
 import os
 import random
-import string
-from flask import (
-    Flask,
-    jsonify,
-    redirect,
-    render_template_string,
-    request,
-    session,
-    url_for,
-)
+import smtplib
+from email.mime.text import MIMEText
+from functools import wraps
+
 import requests
+from flask import Flask, jsonify, redirect, render_template_string, request, session, url_for
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("SECRET_KEY", "yoyo-gatya-secret-key-2026")
-app.permanent_session_lifetime = timedelta(days=180)
+app.secret_key = os.environ.get("SECRET_KEY", "yoyo-gatya-secret-key-change-in-prod")
 
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
 ADMIN_PASS = os.environ.get("ADMIN_PASS", "miwa-admin")
-SYNC_TOKEN = os.environ.get("SYNC_TOKEN", "yoyo-sync-secret-2026")
 
-DEFAULT_PICKUPS = [
-    {
-        "slot": 1,
-        "title": "ピックアップ1",
-        "period": "12/13 〜 12/20",
-        "image_data": "",
-        "prizes": [
-            {"id": "p1-1", "name": "SSR 限定アクスタ", "rarity": "SSR", "tier": "hit", "weight": 10},
-            {"id": "p1-2", "name": "SR ブロマイド", "rarity": "SR", "tier": "normal", "weight": 25},
-            {"id": "p1-3", "name": "N ステッカー", "rarity": "N", "tier": "miss", "weight": 65},
-        ],
-    },
-    {
-        "slot": 2,
-        "title": "ピックアップ2",
-        "period": "12/21 〜 12/28",
-        "image_data": "",
-        "prizes": [
-            {"id": "p2-1", "name": "SSR 特別ボイス", "rarity": "SSR", "tier": "hit", "weight": 12},
-            {"id": "p2-2", "name": "R 缶バッジ", "rarity": "R", "tier": "normal", "weight": 38},
-            {"id": "p2-3", "name": "N チケット片", "rarity": "N", "tier": "miss", "weight": 50},
-        ],
-    },
-    {
-        "slot": 3,
-        "title": "ピックアップ3",
-        "period": "12/29 〜 01/05",
-        "image_data": "",
-        "prizes": [
-            {"id": "p3-1", "name": "SSR 記念壁紙", "rarity": "SSR", "tier": "hit", "weight": 15},
-            {"id": "p3-2", "name": "SR ポストカード", "rarity": "SR", "tier": "normal", "weight": 35},
-            {"id": "p3-3", "name": "N スタンプ", "rarity": "N", "tier": "miss", "weight": 50},
-        ],
-    },
-]
+GMAIL_SENDER = os.environ.get("GMAIL_SENDER", "")
+GMAIL_APP_PASSWORD = os.environ.get("GMAIL_APP_PASSWORD", "")
 
-DEFAULT_TICKET_ITEMS = [
-    {
-        "id": "t-1",
-        "title": "限定ボイス",
-        "desc": "チケットで交換できる特典ボイスです。",
-        "cost": 3,
-        "need_chat": False,
-        "image_data": "",
-    },
-    {
-        "id": "t-2",
-        "title": "個別メッセージ枠",
-        "desc": "交換後に管理者とチャットでやり取りできます。",
-        "cost": 10,
-        "need_chat": True,
-        "image_data": "",
-    },
-]
-
-DEFAULT_ANNOUNCEMENTS = [
-    {
-        "id": 1,
-        "title": "初配信日決定!",
-        "date": "2026年12月20日",
-        "body": "初配信の日程が決定しました！当日はガチャ企画も予定しています。",
-    },
-    {
-        "id": 2,
-        "title": "枠回り開始!",
-        "date": "2026年12月15日",
-        "body": "配信枠回りを開始しました。参加ポイントはログインコードで反映されます。",
-    },
-]
+# インメモリフォールバック（SUPABASE_URL / SUPABASE_KEY 未設定時のローカル動作確認用）
+MEMORY_DB = {
+    "users": [],
+    "gift_logs": [],
+    "gacha_items": [
+        {"id": 1, "pickup": 1, "name": "限定アクリルスタンド", "rarity": "SSR", "tier": "hit", "weight": 8, "description": "当たり景品", "exchange_cost": 3},
+        {"id": 2, "pickup": 1, "name": "缶バッジ", "rarity": "SR", "tier": "normal", "weight": 32, "description": "通常景品", "exchange_cost": 2},
+        {"id": 3, "pickup": 1, "name": "応援ステッカー", "rarity": "R", "tier": "miss", "weight": 60, "description": "参加賞", "exchange_cost": 1},
+    ],
+    "user_inventory": [],
+    "announcements": [],
+    "app_settings": [
+        {"key": "admin_gmail", "value": ""},
+        {"key": "schedule_image_url", "value": ""},
+        {
+            "key": "pickups_config",
+            "value": json.dumps(
+                {
+                    "1": {"title": "Pick UP 1", "period": "開催期間を設定中", "image": ""},
+                    "2": {"title": "Pick UP 2", "period": "開催期間を設定中", "image": ""},
+                    "3": {"title": "Pick UP 3", "period": "開催期間を設定中", "image": ""},
+                },
+                ensure_ascii=False,
+            ),
+        },
+        {
+            "key": "event_button",
+            "value": json.dumps(
+                {"label": "", "url": "", "start_at": "", "end_at": ""},
+                ensure_ascii=False,
+            ),
+        },
+    ],
+    "ticket_products": [
+        {
+            "id": 1,
+            "title": "限定ボイス＆メッセージ",
+            "description": "交換後に専用チャットが開始されます。",
+            "cost": 3,
+            "image": "",
+            "requires_chat": True,
+        }
+    ],
+    "chats": [],
+    "chat_messages": [],
+    "questions": [],
+    "inquiries": [],
+}
 
 
-def hash_pw(raw_pw: str) -> str:
-    return hashlib.sha256((raw_pw or "").encode("utf-8")).hexdigest()
+def has_supabase():
+    return bool(SUPABASE_URL and SUPABASE_KEY)
 
 
-def sb_headers():
+def sb_headers(prefer="return=representation"):
     return {
         "apikey": SUPABASE_KEY,
         "Authorization": f"Bearer {SUPABASE_KEY}",
         "Content-Type": "application/json",
-        "Prefer": "return=representation",
+        "Prefer": prefer,
     }
-
-
-def sb_configured():
-    return bool(SUPABASE_URL and SUPABASE_KEY)
 
 
 def sb_get(table, params=None):
-    if not sb_configured():
-        return None
-    try:
-        url = f"{SUPABASE_URL}/rest/v1/{table}"
-        res = requests.get(url, headers=sb_headers(), params=params or {}, timeout=10)
-        if res.status_code == 200:
-            return res.json()
-    except requests.RequestException:
-        pass
-    return None
+    if not has_supabase():
+        rows = list(MEMORY_DB.get(table, []))
+        if params:
+            for k, v in params.items():
+                if k in ("order", "limit"):
+                    continue
+                if isinstance(v, str) and v.startswith("eq."):
+                    target = v[3:]
+                    rows = [r for r in rows if str(r.get(k)) == target]
+        return rows
+    url = f"{SUPABASE_URL}/rest/v1/{table}"
+    resp = requests.get(url, headers=sb_headers(), params=params or {}, timeout=15)
+    if resp.status_code >= 400:
+        return []
+    return resp.json()
 
 
-def sb_patch(table, match_col, match_val, payload):
-    if not sb_configured():
-        return None
-    try:
-        url = f"{SUPABASE_URL}/rest/v1/{table}"
-        params = {match_col: f"eq.{match_val}"}
-        res = requests.patch(url, headers=sb_headers(), params=params, json=payload, timeout=10)
-        if res.status_code in (200, 204):
-            return res.json() if res.text else []
-    except requests.RequestException:
-        pass
-    return None
+def sb_insert(table, payload):
+    if not has_supabase():
+        rows = MEMORY_DB.setdefault(table, [])
+        item = dict(payload)
+        if "id" not in item:
+            max_id = max([int(r.get("id", 0)) for r in rows if str(r.get("id", "")).isdigit()] or [0])
+            item["id"] = max_id + 1
+        if "created_at" not in item:
+            item["created_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        rows.append(item)
+        return [item]
+    url = f"{SUPABASE_URL}/rest/v1/{table}"
+    resp = requests.post(url, headers=sb_headers(), json=payload, timeout=15)
+    if resp.status_code >= 400:
+        return []
+    data = resp.json()
+    return data if isinstance(data, list) else [data]
 
 
-def sb_post(table, payload):
-    if not sb_configured():
-        return None
-    try:
-        url = f"{SUPABASE_URL}/rest/v1/{table}"
-        res = requests.post(url, headers=sb_headers(), json=payload, timeout=10)
-        if res.status_code in (200, 201):
-            return res.json() if res.text else []
-    except requests.RequestException:
-        pass
-    return None
+def sb_patch(table, filters, payload):
+    if not has_supabase():
+        rows = MEMORY_DB.setdefault(table, [])
+        updated = []
+        for r in rows:
+            matched = True
+            for k, v in filters.items():
+                val = v[3:] if isinstance(v, str) and v.startswith("eq.") else str(v)
+                if str(r.get(k)) != val:
+                    matched = False
+                    break
+            if matched:
+                r.update(payload)
+                updated.append(dict(r))
+        return updated
+    url = f"{SUPABASE_URL}/rest/v1/{table}"
+    resp = requests.patch(url, headers=sb_headers(), params=filters, json=payload, timeout=15)
+    if resp.status_code >= 400:
+        return []
+    data = resp.json()
+    return data if isinstance(data, list) else [data]
 
 
-def get_setting_json(key: str, default_val):
-    if sb_configured():
-        rows = sb_get("app_settings", {"key": f"eq.{key}", "select": "*"})
-        if rows and rows[0].get("value"):
-            try:
-                return json.loads(rows[0]["value"])
-            except Exception:
-                pass
-    if key in session:
-        return session[key]
-    return default_val
+def sb_delete(table, filters):
+    if not has_supabase():
+        rows = MEMORY_DB.setdefault(table, [])
+        kept = []
+        for r in rows:
+            matched = True
+            for k, v in filters.items():
+                val = v[3:] if isinstance(v, str) and v.startswith("eq.") else str(v)
+                if str(r.get(k)) != val:
+                    matched = False
+                    break
+            if not matched:
+                kept.append(r)
+        MEMORY_DB[table] = kept
+        return True
+    url = f"{SUPABASE_URL}/rest/v1/{table}"
+    resp = requests.delete(url, headers=sb_headers(), params=filters, timeout=15)
+    return resp.status_code < 400
 
 
-def save_setting_json(key: str, val):
-    session[key] = val
-    if sb_configured():
-        serialized = json.dumps(val, ensure_ascii=False)
-        existing = sb_get("app_settings", {"key": f"eq.{key}", "select": "*"})
-        if existing:
-            sb_patch("app_settings", "key", key, {"value": serialized})
-        else:
-            sb_post("app_settings", {"key": key, "value": serialized})
+def get_setting(key, default=""):
+    rows = sb_get("app_settings", {"key": f"eq.{key}", "limit": "1"})
+    if rows:
+        return rows[0].get("value", default)
+    return default
 
 
-def file_to_data_url(file_storage, max_bytes=1_500_000):
-    if not file_storage or not file_storage.filename:
-        return None, None
-    raw = file_storage.read()
-    if len(raw) > max_bytes:
-        return None, "画像サイズが大きすぎます（1.5MB以下にしてください）。"
-    mime = file_storage.mimetype or "image/png"
-    b64 = base64.b64encode(raw).decode("ascii")
-    return f"data:{mime};base64,{b64}", None
+def set_setting(key, value):
+    rows = sb_get("app_settings", {"key": f"eq.{key}", "limit": "1"})
+    if rows:
+        sb_patch("app_settings", {"key": f"eq.{key}"}, {"value": str(value)})
+    else:
+        sb_insert("app_settings", {"key": key, "value": str(value)})
 
 
-def get_pickups():
-    raw = get_setting_json("pickup_gacha_slots", None)
-    if not isinstance(raw, list) or len(raw) < 3:
-        return [json.loads(json.dumps(x)) for x in DEFAULT_PICKUPS]
-    out = []
-    for idx in range(3):
-        base = DEFAULT_PICKUPS[idx]
-        item = raw[idx] if idx < len(raw) and isinstance(raw[idx], dict) else {}
-        prizes = item.get("prizes") if isinstance(item.get("prizes"), list) else base["prizes"]
-        clean_prizes = []
-        for p in prizes:
-            clean_prizes.append(
-                {
-                    "id": str(p.get("id") or f"p{idx+1}-{random.randint(1000,9999)}"),
-                    "name": str(p.get("name") or "景品"),
-                    "rarity": str(p.get("rarity") or "N"),
-                    "tier": str(p.get("tier") or "normal"),
-                    "weight": max(1, int(p.get("weight") or 10)),
-                }
-            )
-        out.append(
-            {
-                "slot": idx + 1,
-                "title": str(item.get("title") or base["title"]),
-                "period": str(item.get("period") or base["period"]),
-                "image_data": str(item.get("image_data") or ""),
-                "prizes": clean_prizes,
-            }
-        )
-    return out
-
-
-def save_pickups(pickups_list):
-    save_setting_json("pickup_gacha_slots", pickups_list)
-
-
-def get_ticket_items():
-    raw = get_setting_json("ticket_exchange_items", None)
-    if isinstance(raw, list) and raw:
-        return raw
-    return [json.loads(json.dumps(x)) for x in DEFAULT_TICKET_ITEMS]
-
-
-def save_ticket_items(items_list):
-    save_setting_json("ticket_exchange_items", items_list)
-
-
-def get_chat_state():
-    """
-    active_messages: ユーザー画面と管理画面の両方（または残っている分）に表示されるチャット
-    archived_records: 管理者がユーザー画面から消去したあとも管理側記録として残すログ
-    """
-    default_chat = {"active_messages": [], "archived_records": []}
-    raw = get_setting_json("chat_system_state", default_chat)
-    if isinstance(raw, dict):
-        return {
-            "active_messages": list(raw.get("active_messages") or []),
-            "archived_records": list(raw.get("archived_records") or []),
-        }
-    return default_chat
-
-
-def save_chat_state(state_obj: dict):
-    save_setting_json("chat_system_state", state_obj)
-
-
-def append_chat_message(username: str, sender_role: str, text: str, system_auto: bool = False):
-    st = get_chat_state()
-    msg_item = {
-        "id": f"msg-{datetime.now().strftime('%Y%m%d%H%M%S')}-{random.randint(100,999)}",
-        "username": username or "ゲスト",
-        "sender": sender_role,  # "user" / "admin" / "system"
-        "text": text,
-        "system_auto": system_auto,
-        "time": datetime.now().strftime("%Y-%m-%d %H:%M"),
-    }
-    st["active_messages"].append(msg_item)
-    save_chat_state(st)
-
-
-def get_announcements():
-    raw = get_setting_json("announcements_list", None)
-    if isinstance(raw, list) and raw:
-        return raw
-    return list(DEFAULT_ANNOUNCEMENTS)
-
-
-def save_announcements(ann_list):
-    save_setting_json("announcements_list", ann_list)
-
-
-def get_event_button_config():
+def get_pickups_config():
+    raw = get_setting("pickups_config", "")
     default_cfg = {
-        "enabled": False,
-        "label": "期間限定イベントへ",
-        "url": "",
-        "start_at": "",
-        "end_at": "",
+        "1": {"title": "Pick UP 1", "period": "開催期間を設定中", "image": ""},
+        "2": {"title": "Pick UP 2", "period": "開催期間を設定中", "image": ""},
+        "3": {"title": "Pick UP 3", "period": "開催期間を設定中", "image": ""},
     }
-    raw = get_setting_json("event_button_cfg", default_cfg)
-    if isinstance(raw, dict):
-        merged = dict(default_cfg)
-        merged.update(raw)
-        return merged
-    return default_cfg
+    if not raw:
+        return default_cfg
+    try:
+        parsed = json.loads(raw)
+        for k in ("1", "2", "3"):
+            if k not in parsed:
+                parsed[k] = default_cfg[k]
+        return parsed
+    except Exception:
+        return default_cfg
 
 
-def save_event_button_config(cfg: dict):
-    save_setting_json("event_button_cfg", cfg)
-
-
-def is_event_button_active(cfg: dict) -> bool:
-    if not cfg.get("enabled") or not (cfg.get("url") or "").strip():
-        return False
-    now = datetime.now()
+def get_active_event_button():
+    raw = get_setting("event_button", "")
+    if not raw:
+        return None
+    try:
+        cfg = json.loads(raw)
+    except Exception:
+        return None
+    label = (cfg.get("label") or "").strip()
+    url = (cfg.get("url") or "").strip()
+    if not label or not url:
+        return None
+    now = datetime.datetime.now()
     start_str = (cfg.get("start_at") or "").strip()
     end_str = (cfg.get("end_at") or "").strip()
-
-    def _parse_dt(s):
-        for fmt in ("%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
-            try:
-                return datetime.strptime(s, fmt)
-            except ValueError:
-                continue
-        return None
-
-    if start_str:
-        dt_s = _parse_dt(start_str)
-        if dt_s and now < dt_s:
-            return False
-    if end_str:
-        dt_e = _parse_dt(end_str)
-        if dt_e and now > dt_e:
-            return False
-    return True
+    try:
+        if start_str:
+            start_dt = datetime.datetime.fromisoformat(start_str)
+            if now < start_dt:
+                return None
+        if end_str:
+            end_dt = datetime.datetime.fromisoformat(end_str)
+            if now > end_dt:
+                return None
+    except Exception:
+        pass
+    return {"label": label, "url": url}
 
 
-def get_synced_yoyo_state():
-    default_state = {
-        "known_users": [],
-        "user_points": {},
-        "user_registered_dates": {},
-        "recent_memories": [],
-        "synced_at": "",
-    }
-    raw = get_setting_json("yoyo_synced_state", default_state)
-    return raw if isinstance(raw, dict) else default_state
+def compute_cumulative_points(user_id):
+    user_rows = sb_get("users", {"id": f"eq.{user_id}", "limit": "1"})
+    base_pts = int(user_rows[0].get("points", 0)) if user_rows else 0
+    logs = sb_get("gift_logs", {"user_id": f"eq.{user_id}"})
+    log_pts = sum(int(g.get("points", 0)) for g in logs)
+    # 現在の所持ポイント＋ギフトログ累計の大きい方または合算を累計として扱う
+    return max(base_pts, base_pts + log_pts if log_pts > 0 else base_pts)
 
 
-def save_synced_yoyo_state(state_obj: dict):
-    save_setting_json("yoyo_synced_state", state_obj)
+def build_cumulative_ranking():
+    users = sb_get("users")
+    logs = sb_get("gift_logs")
+    gift_by_user = {}
+    for g in logs:
+        uid = str(g.get("user_id"))
+        gift_by_user[uid] = gift_by_user.get(uid, 0) + int(g.get("points", 0))
 
-
-def get_issued_codes():
-    raw = get_setting_json("issued_login_codes", {})
-    return raw if isinstance(raw, dict) else {}
-
-
-def save_issued_codes(codes_map: dict):
-    save_setting_json("issued_login_codes", codes_map)
-
-
-def generate_unique_code(existing_codes: dict) -> str:
-    alphabet = string.ascii_uppercase + string.digits
-    for _ in range(100):
-        cand = f"YOYO-{''.join(random.choices(alphabet, k=6))}"
-        if cand not in existing_codes:
-            return cand
-    return f"YOYO-{random.randint(100000, 999999)}"
-
-
-def issue_or_update_code_for_listener(listener_name: str, force_new: bool = False):
-    clean_name = (listener_name or "").strip()
-    if not clean_name:
-        return None
-    synced_pts = get_synced_yoyo_state().get("user_points") or {}
-    pt_val = max(0, int(synced_pts.get(clean_name, 0) or 0))
-
-    codes_map = dict(get_issued_codes())
-    existing_code = None
-    for code_str, info in codes_map.items():
-        if (info or {}).get("listener_name") == clean_name:
-            existing_code = code_str
-            break
-
-    if existing_code and not force_new:
-        code_to_use = existing_code
-    else:
-        if existing_code and force_new:
-            del codes_map[existing_code]
-        code_to_use = generate_unique_code(codes_map)
-
-    codes_map[code_to_use] = {
-        "code": code_to_use,
-        "listener_name": clean_name,
-        "points": pt_val,
-        "tickets": 0,
-        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-    }
-    save_issued_codes(codes_map)
-    return codes_map[code_to_use]
-
-
-def lookup_login_code(code: str):
-    clean = (code or "").strip().upper()
-    if not clean:
-        return None
-    issued = get_issued_codes()
-    if clean in issued:
-        entry = dict(issued[clean])
-        lname = entry.get("listener_name")
-        if lname:
-            synced_pts = get_synced_yoyo_state().get("user_points") or {}
-            if lname in synced_pts:
-                entry["points"] = max(0, int(synced_pts.get(lname, 0) or 0))
-        return entry
-    return None
+    ranking = []
+    for u in users:
+        uid = u.get("id")
+        pts = int(u.get("points", 0))
+        cum = pts + gift_by_user.get(str(uid), 0)
+        ranking.append(
+            {
+                "id": uid,
+                "name": u.get("name", "ユーザー"),
+                "points": pts,
+                "cumulative_points": cum,
+            }
+        )
+    ranking.sort(key=lambda x: x["cumulative_points"], reverse=True)
+    for idx, item in enumerate(ranking, start=1):
+        item["rank"] = idx
+    return ranking
 
 
 def get_current_user():
-    session.permanent = True
-    username = session.get("user")
-    if not username:
+    uid = session.get("user_id")
+    if not uid:
         return None
-
-    rows = sb_get("users", {"username": f"eq.{username}", "select": "*"})
-    if rows and len(rows) > 0:
-        u = rows[0]
-        u.setdefault("points", 0)
-        u.setdefault("tickets", 0)
-        u.setdefault("total_points", int(u.get("monthly_points") or u.get("points") or 0))
-        u.setdefault("login_code", session.get("login_code", ""))
-        u.setdefault("linked_listener", session.get("linked_listener", ""))
-        u.setdefault("icon_url", session.get("icon_url", ""))
-        u.setdefault("collection", [])
-        return u
-
-    pts = int(session.get("fb_points", 0))
-    return {
-        "id": username,
-        "username": username,
-        "login_code": session.get("login_code", ""),
-        "linked_listener": session.get("linked_listener", ""),
-        "points": pts,
-        "tickets": int(session.get("fb_tickets", 0)),
-        "total_points": int(session.get("fb_total_points", pts)),
-        "icon_url": session.get("icon_url", ""),
-        "collection": session.get("fb_collection", []),
-    }
+    rows = sb_get("users", {"id": f"eq.{uid}", "limit": "1"})
+    if not rows:
+        return None
+    user = dict(rows[0])
+    ranking = build_cumulative_ranking()
+    rank_map = {str(r["id"]): r for r in ranking}
+    info = rank_map.get(str(uid), {"rank": 0, "cumulative_points": int(user.get("points", 0))})
+    user["rank"] = info["rank"]
+    user["cumulative_points"] = info["cumulative_points"]
+    user["tickets"] = int(user.get("tickets", int(user.get("points", 0)) // 100))
+    return user
 
 
-def save_user_data(user_obj: dict):
-    session.permanent = True
-    session["user"] = user_obj["username"]
-    session["login_code"] = user_obj.get("login_code", "")
-    session["linked_listener"] = user_obj.get("linked_listener", "")
-    session["icon_url"] = user_obj.get("icon_url", "")
-    session["fb_points"] = int(user_obj.get("points", 0))
-    session["fb_tickets"] = int(user_obj.get("tickets", 0))
-    session["fb_total_points"] = int(user_obj.get("total_points", 0))
-    session["fb_collection"] = user_obj.get("collection", [])
-
-    if sb_configured():
-        sb_patch(
-            "users",
-            "username",
-            user_obj["username"],
-            {
-                "points": int(user_obj.get("points", 0)),
-                "tickets": int(user_obj.get("tickets", 0)),
-                "monthly_points": int(user_obj.get("total_points", 0)),
-                "collection": user_obj.get("collection", []),
-            },
-        )
-
-
-def build_cumulative_ranking(current_user: dict):
-    """累計ポイント（今まで獲得・投げたポイントの総数）ランキングを作成"""
-    scores = {}
-    synced_pts = get_synced_yoyo_state().get("user_points") or {}
-    for uname, pt in synced_pts.items():
-        scores[str(uname)] = max(scores.get(str(uname), 0), int(pt or 0))
-
-    sb_users = sb_get("users", {"select": "username,points,monthly_points"})
-    if sb_users:
-        for r in sb_users:
-            uname = str(r.get("username") or "").strip()
-            if uname:
-                val = max(int(r.get("monthly_points") or 0), int(r.get("points") or 0))
-                scores[uname] = max(scores.get(uname, 0), val)
-
-    if current_user and current_user.get("username"):
-        cur_name = str(current_user["username"])
-        cur_cum = max(
-            int(current_user.get("total_points") or 0),
-            int(current_user.get("points") or 0),
-        )
-        scores[cur_name] = max(scores.get(cur_name, 0), cur_cum)
-
-    ranked = sorted(scores.items(), key=lambda x: x[1], reverse=True)
-    return ranked[:10]
-
-
-def draw_once(prizes):
-    weights = [max(1, int(p.get("weight") or 1)) for p in prizes]
-    return random.choices(prizes, weights=weights, k=1)[0]
+def send_gmail_notice(subject, body):
+    admin_gmail = (get_setting("admin_gmail", "") or "").strip()
+    recipient = admin_gmail or GMAIL_SENDER
+    if not recipient or not GMAIL_SENDER or not GMAIL_APP_PASSWORD:
+        return False
+    try:
+        msg = MIMEText(body, "plain", "utf-8")
+        msg["Subject"] = subject
+        msg["From"] = GMAIL_SENDER
+        msg["To"] = recipient
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=10) as server:
+            server.login(GMAIL_SENDER, GMAIL_APP_PASSWORD)
+            server.sendmail(GMAIL_SENDER, [recipient], msg.as_string())
+        return True
+    except Exception:
+        return False
 
 
 def admin_required(f):
@@ -507,1083 +306,1357 @@ def admin_required(f):
     return decorated
 
 
-COMMON_CSS = """
+BASE_CSS = """
 <style>
-  :root {
-    --bg-main: linear-gradient(160deg, #0b2469 0%, #1d4ed8 52%, #60a5fa 100%);
-    --card-bg: #c7dcff;
-    --card-border: #67e8f9;
-    --card-shadow: #4f77d4;
-    --pill-bg: #9db4d8;
-    --pill-text: #111827;
-    --banner-bg: #c9defc;
-    --banner-text: #090d16;
-    --btn-bg: #c9defc;
-    --btn-shadow: #fde68a;
-    --nav-bg: #c4f7f9;
-    --nav-text: #111827;
-    --text-on-bg: #ffffff;
-    --text-on-card: #090d16;
-  }
-  body[data-theme="candy"] {
-    --bg-main: linear-gradient(160deg, #ff6fa5 0%, #ff9b71 52%, #ffd166 100%);
-    --card-bg: #fff5eb; --card-border: #ff85b3; --card-shadow: #f59e0b;
-    --pill-bg: #fde68a; --pill-text: #29151c; --banner-bg: #fff1d6; --banner-text: #29151c;
-    --btn-bg: #ffe4ec; --btn-shadow: #fde68a; --nav-bg: #fef08a; --nav-text: #29151c;
-    --text-on-bg: #ffffff; --text-on-card: #29151c;
-  }
-  body[data-theme="neon"] {
-    --bg-main: linear-gradient(160deg, #090c1c 0%, #171336 52%, #2b124c 100%);
-    --card-bg: #1c2340; --card-border: #00f5d4; --card-shadow: #9b5de5;
-    --pill-bg: #2a335c; --pill-text: #f8fafc; --banner-bg: #26214d; --banner-text: #00f5d4;
-    --btn-bg: #232c52; --btn-shadow: #00f5d4; --nav-bg: #312e81; --nav-text: #f8fafc;
-    --text-on-bg: #f8fafc; --text-on-card: #f8fafc;
-  }
-  body[data-theme="pastel"] {
-    --bg-main: linear-gradient(160deg, #d6d2f8 0%, #ead8f4 52%, #d4f0ea 100%);
-    --card-bg: #ffffff; --card-border: #a5f3fc; --card-shadow: #c4b5fd;
-    --pill-bg: #ede9fe; --pill-text: #231f36; --banner-bg: #f5f3ff; --banner-text: #231f36;
-    --btn-bg: #ecfeff; --btn-shadow: #fbcfe8; --nav-bg: #dcfce7; --nav-text: #231f36;
-    --text-on-bg: #231f36; --text-on-card: #231f36;
-  }
-  body[data-theme="gold"] {
-    --bg-main: linear-gradient(160deg, #111524 0%, #1f2740 52%, #3b301b 100%);
-    --card-bg: #faf5e6; --card-border: #f5c451; --card-shadow: #b47b1e;
-    --pill-bg: #f3dfb0; --pill-text: #1f1b14; --banner-bg: #fff8e1; --banner-text: #1f1b14;
-    --btn-bg: #fef3c7; --btn-shadow: #d97706; --nav-bg: #f3dfb0; --nav-text: #1f1b14;
-    --text-on-bg: #fff8e7; --text-on-card: #1f1b14;
-  }
-  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  * { box-sizing: border-box; }
   body {
-    margin: 0; min-height: 100vh;
+    margin: 0;
     font-family: "Hiragino Kaku Gothic ProN", "Yu Gothic", "Meiryo", sans-serif;
-    background: var(--bg-main); color: var(--text-on-bg); overflow-x: hidden; position: relative;
-    line-height: 1.5;
+    background: linear-gradient(180deg, #0b266b 0%, #1d49ad 52%, #4a78e0 100%);
+    background-attachment: fixed;
+    color: #0e1b3d;
+    min-height: 100vh;
+    padding-bottom: 104px;
+    line-height: 1.65;
+    white-space: pre-line;
   }
-  #customBgLayer {
-    position: fixed; inset: 0; background-size: cover; background-position: center;
-    opacity: 0.35; pointer-events: none; z-index: 0; display: none;
+  .app-shell {
+    max-width: 540px;
+    margin: 0 auto;
+    min-height: 100vh;
+    position: relative;
   }
-  .page-wrap { position: relative; z-index: 1; max-width: 560px; margin: 0 auto; min-height: 100vh; padding: 0 14px 128px; }
-  .header-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
-  .arrow-banner {
-    background: var(--banner-bg); color: var(--banner-text); font-size: 20px; font-weight: 900;
-    padding: 13px 32px 13px 16px;
-    clip-path: polygon(0 0, calc(100% - 24px) 0, 100% 50%, calc(100% - 24px) 100%, 0 100%);
-    box-shadow: 0 4px 10px rgba(0, 0, 0, 0.22); white-space: nowrap;
+  .top-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 14px;
+    gap: 10px;
   }
-  .stat-stack { display: flex; flex-direction: column; gap: 8px; padding-top: 8px; min-width: 120px; }
-  .stat-pill {
-    background: var(--pill-bg); color: var(--pill-text); border-radius: 999px;
-    padding: 7px 14px; font-size: 12px; font-weight: 800; text-align: center; white-space: nowrap;
+  .title-banner {
+    background: #c8dcff;
+    color: #060b1c;
+    font-weight: 900;
+    font-size: 20px;
+    padding: 10px 24px 10px 18px;
+    clip-path: polygon(0 0, 88% 0, 100% 50%, 88% 100%, 0 100%);
+    min-width: 190px;
   }
-  .menu-trigger-wrap { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
-  .hamburger-lines {
-    width: 44px; height: 40px; background: transparent; border: none; cursor: pointer;
-    display: flex; flex-direction: column; justify-content: space-between; padding: 5px 4px;
+  .status-pills {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    align-items: flex-end;
   }
-  .hamburger-lines span { display: block; height: 5px; width: 100%; background: #ffffff; border-radius: 999px; }
-  .top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .status-pill {
+    background: rgba(140, 155, 185, 0.85);
+    color: #111827;
+    font-weight: 700;
+    font-size: 13px;
+    padding: 6px 14px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+  .menu-trigger-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 16px 12px;
+  }
+  .hamburger-btn {
+    background: transparent;
+    border: none;
+    color: #ffffff;
+    font-size: 30px;
+    font-weight: 900;
+    cursor: pointer;
+    padding: 4px 10px;
+    line-height: 1;
+  }
   .back-gacha-btn {
-    background: #ffffff; color: #090d16; text-decoration: none; border-radius: 999px;
-    padding: 7px 13px; font-size: 12px; font-weight: 900; box-shadow: 0 3px 8px rgba(0, 0, 0, 0.2);
-    white-space: nowrap;
+    background: rgba(255, 255, 255, 0.9);
+    color: #0b266b;
+    border: 2px solid #67e8f9;
+    border-radius: 999px;
+    padding: 8px 14px;
+    font-weight: 800;
+    font-size: 13px;
+    text-decoration: none;
+    display: inline-block;
   }
-  .event-jump-btn {
-    background: #fef08a; color: #090d16; text-decoration: none; border-radius: 999px;
-    padding: 7px 13px; font-size: 12px; font-weight: 900; box-shadow: 0 3px 8px rgba(0, 0, 0, 0.25);
-    white-space: nowrap;
+  .panel-card {
+    background: #bfd7ff;
+    border: 3px solid #5eead4;
+    border-radius: 22px;
+    box-shadow: 0 8px 0 #3b6ce0;
+    padding: 18px;
+    margin: 0 14px 18px;
   }
-  .side-backdrop { display: none; position: fixed; inset: 0; background: rgba(0, 0, 0, 0.45); z-index: 60; }
-  .side-backdrop.open { display: block; }
-  .side-menu {
-    position: fixed; top: 0; left: -340px; width: 310px; max-width: 85vw; height: 100vh;
-    background: #f8fafc; color: #090d16; z-index: 70; padding: 20px 18px; overflow-y: auto;
-    transition: left 0.25s ease; box-shadow: 4px 0 18px rgba(0, 0, 0, 0.35);
+  .panel-title {
+    text-align: center;
+    font-size: 24px;
+    font-weight: 900;
+    color: #050a18;
+    margin: 4px 0 14px;
+    line-height: 1.35;
   }
-  .side-menu.open { left: 0; }
-  .side-close { background: transparent; border: none; font-size: 36px; line-height: 1; color: #60a5fa; cursor: pointer; display: block; margin-left: auto; }
-  .side-item-btn {
-    width: 100%; background: #ffffff; color: #090d16; border: 1px solid #cbd5e1; border-radius: 12px;
-    padding: 12px; margin-bottom: 10px; font-size: 15px; font-weight: 900; text-align: center;
-    cursor: pointer; display: block; text-decoration: none; white-space: nowrap;
+  .hero-white-text {
+    color: #ffffff;
+    text-align: center;
+    font-weight: 900;
+    text-shadow: 0 2px 6px rgba(0,0,0,0.45);
+    padding: 0 16px;
   }
-  .blue-frame {
-    background: var(--card-bg); color: var(--text-on-card); border: 3px solid var(--card-border);
-    border-radius: 24px; padding: 18px 16px; box-shadow: 6px 8px 0 var(--card-shadow);
+  .field-label {
+    display: block;
+    font-size: 19px;
+    font-weight: 900;
+    color: #050a18;
+    margin: 12px 0 6px;
   }
-  .gacha-stage { display: flex; align-items: flex-start; gap: 10px; margin-top: 8px; }
-  .slant-tabs { display: flex; flex-direction: column; gap: 10px; width: 76px; flex-shrink: 0; padding-top: 20px; }
-  .slant-tab {
-    background: #f9c5d8; color: #090d16; border: none; padding: 14px 6px;
-    font-size: 12px; font-weight: 900; line-height: 1.3; cursor: pointer;
-    transform: skewY(12deg); box-shadow: 3px 4px 0 rgba(0, 0, 0, 0.22);
+  .field-sub {
+    font-size: 13px;
+    font-weight: 800;
+    color: #050a18;
+    margin-bottom: 6px;
   }
-  .slant-tab.alt { background: #d8c8f5; }
-  .slant-tab.third { background: #fde68a; }
-  .slant-tab.active { outline: 3px solid #ffffff; }
-  .pickup-card {
-    position: relative; flex: 1; min-height: 340px; background: var(--card-bg); color: #be123c;
-    border: 3px solid var(--card-border); border-radius: 24px; box-shadow: 6px 8px 0 var(--card-shadow);
-    overflow: hidden; display: flex; flex-direction: column; align-items: center; justify-content: center;
-    padding: 20px; text-align: center;
+  input[type="text"],
+  input[type="password"],
+  input[type="number"],
+  input[type="datetime-local"],
+  select,
+  textarea {
+    width: 100%;
+    padding: 12px 14px;
+    border-radius: 14px;
+    border: 2px solid #93c5fd;
+    background: #ffffff;
+    font-size: 15px;
+    font-family: inherit;
+    color: #0f172a;
   }
-  .period-ribbon {
-    position: absolute; top: -2px; right: 18px;
-    background: linear-gradient(180deg, #818cf8 0%, #67e8f9 100%); color: #090d16;
-    font-size: 12px; font-weight: 900; line-height: 1.35; padding: 12px 10px 18px;
-    clip-path: polygon(0 0, 100% 0, 100% 80%, 50% 100%, 0 80%);
+  textarea {
+    min-height: 120px;
+    resize: vertical;
   }
-  .spin-row { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 20px; }
-  .spin-pill {
-    background: var(--btn-bg); color: var(--banner-text); border: none; border-radius: 999px;
-    padding: 14px 10px; font-size: 15px; font-weight: 900; line-height: 1.35; cursor: pointer;
-    box-shadow: 4px 5px 0 var(--btn-shadow);
+  .btn-primary {
+    display: block;
+    width: 100%;
+    padding: 13px 18px;
+    border: none;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #7c5cff 0%, #48c6ef 100%);
+    box-shadow: 0 5px 0 #fde68a;
+    color: #050a18;
+    font-weight: 900;
+    font-size: 16px;
+    text-align: center;
+    text-decoration: none;
+    cursor: pointer;
+    margin-top: 14px;
   }
-  .bottom-bar {
-    position: fixed; left: 50%; bottom: 12px; transform: translateX(-50%);
-    width: calc(100% - 24px); max-width: 536px; display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; z-index: 40;
+  .btn-blue {
+    display: block;
+    width: 100%;
+    padding: 12px 16px;
+    border: none;
+    border-radius: 14px;
+    background: #4b74ff;
+    color: #050a18;
+    font-weight: 800;
+    font-size: 15px;
+    text-align: center;
+    text-decoration: none;
+    cursor: pointer;
+    margin-top: 10px;
   }
-  .bottom-btn {
-    background: var(--nav-bg); color: var(--nav-text); text-decoration: none; border-radius: 18px;
-    padding: 15px 6px; font-size: 14px; font-weight: 900; text-align: center; white-space: nowrap;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.28);
+  .btn-danger {
+    background: #ef4444;
+    color: #ffffff;
+    border: none;
+    border-radius: 10px;
+    padding: 6px 12px;
+    font-weight: 800;
+    cursor: pointer;
   }
-  .input-box {
-    width: 100%; background: #ffffff; color: #090d16; border: none; border-radius: 12px;
-    padding: 11px 14px; font-size: 15px; margin-bottom: 10px;
+  .bottom-nav {
+    position: fixed;
+    bottom: 0;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 100%;
+    max-width: 540px;
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+    padding: 8px 10px 10px;
+    background: rgba(11, 38, 107, 0.92);
+    z-index: 40;
   }
-  .sub-panel { display: none; margin-top: 10px; }
-  .sub-panel.open { display: block; }
+  .nav-tile {
+    background: #c4f8ff;
+    color: #060b1c;
+    font-weight: 900;
+    font-size: 14px;
+    text-align: center;
+    text-decoration: none;
+    padding: 16px 6px;
+    border-radius: 20px;
+    border: 3px solid transparent;
+  }
+  .nav-tile.active {
+    border-image: linear-gradient(90deg, #fde047, #f472b6) 1;
+    border-radius: 18px;
+  }
+  .drawer-backdrop {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.45);
+    z-index: 60;
+  }
+  .drawer-backdrop.open {
+    display: flex;
+  }
+  .drawer-panel {
+    width: 72%;
+    max-width: 340px;
+    background: #f8fafc;
+    height: 100%;
+    padding: 20px 16px;
+    overflow-y: auto;
+  }
+  .drawer-link {
+    display: block;
+    padding: 14px 10px;
+    font-size: 19px;
+    font-weight: 900;
+    color: #050a18;
+    text-decoration: none;
+    border-bottom: 1px solid #e2e8f0;
+  }
+  .flash-box {
+    background: #fef08a;
+    color: #050a18;
+    border: 2px solid #eab308;
+    border-radius: 14px;
+    padding: 10px 14px;
+    margin: 0 14px 14px;
+    font-weight: 800;
+    font-size: 14px;
+  }
+  .rank-star {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 54px;
+    height: 54px;
+    background: #fde047;
+    clip-path: polygon(50% 0%, 64% 36%, 100% 50%, 64% 64%, 50% 100%, 36% 64%, 0% 50%, 36% 36%);
+    font-weight: 900;
+    font-size: 14px;
+    flex-shrink: 0;
+  }
+  .list-item-box {
+    background: #ffffff;
+    border-radius: 16px;
+    padding: 12px 14px;
+    margin-bottom: 10px;
+    border: 1px solid #cbd5e1;
+  }
 </style>
 """
 
 
-def render_shell(user, page_title, content_html, extra_script="", is_admin_screen=False, show_back_gacha=True):
-    ev_cfg = get_event_button_config()
-    ev_active = is_event_button_active(ev_cfg)
-    ev_html = ""
-    if ev_active and not is_admin_screen:
-        ev_html = f'<a class="event-jump-btn" href="{ev_cfg.get("url")}" target="_blank" rel="noopener noreferrer">{ev_cfg.get("label") or "イベントへ"}</a>'
-
-    back_html = ""
-    if show_back_gacha and not is_admin_screen:
-        back_html = '<a class="back-gacha-btn" href="{{ url_for(\'index\') }}">ガチャ画面へ戻る</a>'
-
-    if is_admin_screen:
-        stat_html = '<div class="stat-stack"></div>'
-    else:
-        stat_html = """
-        <div class="stat-stack">
-          <div class="stat-pill" id="uiPoints">所持ポイント: {{ user.points if user else 0 }}p</div>
-          <div class="stat-pill" id="uiTickets">所持チケット: {{ user.tickets if user else 0 }}枚</div>
+def render_shell(title, body_html, user=None, active_nav="", show_pills=True, msg=""):
+    pills_html = ""
+    if show_pills:
+        pts_text = f"所持ポイント：{user['points']}p" if user else "所持ポイント数"
+        tkt_text = f"所持チケット：{user['tickets']}枚" if user else "所持チケット数"
+        pills_html = f"""
+        <div class="status-pills">
+          <div class="status-pill">{pts_text}</div>
+          <div class="status-pill">{tkt_text}</div>
         </div>
         """
 
-    return render_template_string(
-        """
-<!doctype html>
+    event_btn = get_active_event_button()
+    event_drawer_html = ""
+    if event_btn:
+        event_drawer_html = (
+            f'<a class="drawer-link" href="{event_btn["url"]}" target="_blank" rel="noopener">'
+            f'{event_btn["label"]}</a>'
+        )
+
+    flash_html = f'<div class="flash-box">{msg}</div>' if msg else ""
+
+    return f"""<!DOCTYPE html>
 <html lang="ja">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>{{ page_title }}</title>
-  """ + COMMON_CSS + """
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{title}</title>
+  {BASE_CSS}
 </head>
 <body>
-  <div id="customBgLayer"></div>
-  <div id="sideBackdrop" class="side-backdrop" onclick="closeSideMenu()"></div>
-  <aside id="sideMenu" class="side-menu">
-    <button type="button" class="side-close" onclick="closeSideMenu()">×</button>
-    <a class="side-item-btn" href="{{ url_for('index') }}">ガチャ画面へ戻る</a>
-    <a class="side-item-btn" href="{{ url_for('chat_page') }}">チャット欄</a>
-    <a class="side-item-btn" href="{{ url_for('notices_page') }}">お知らせ</a>
-    <button type="button" class="side-item-btn" onclick="openSubPanel('customize')">画面のカスタマイズ</button>
-    <div id="panel-customize" class="sub-panel">
-      <div style="font-size:14px;font-weight:900;margin-bottom:6px;">カラーテンプレート</div>
-      <div style="display:grid;gap:6px;margin-bottom:12px;">
-        <button type="button" class="side-item-btn" style="padding:8px;font-size:13px;" onclick="setTheme('royal')">ロイヤルブルー</button>
-        <button type="button" class="side-item-btn" style="padding:8px;font-size:13px;" onclick="setTheme('candy')">ポップ＆キャンディ</button>
-        <button type="button" class="side-item-btn" style="padding:8px;font-size:13px;" onclick="setTheme('neon')">ダーク＆ネオン</button>
-        <button type="button" class="side-item-btn" style="padding:8px;font-size:13px;" onclick="setTheme('pastel')">パステル</button>
-        <button type="button" class="side-item-btn" style="padding:8px;font-size:13px;" onclick="setTheme('gold')">ゴールド</button>
-      </div>
-      <div style="font-size:13px;font-weight:900;margin-bottom:4px;">背景画像設定</div>
-      <input type="file" accept="image/*" style="width:100%;font-size:12px;margin-bottom:6px;" onchange="applyCustomBg(this)" />
-      <button type="button" class="side-item-btn" style="padding:8px;font-size:12px;" onclick="clearCustomBg()">背景画像をリセット</button>
+  <div class="app-shell">
+    <div class="top-header">
+      <div class="title-banner">{title}</div>
+      {pills_html}
     </div>
-    <div style="margin-top:14px;padding-top:10px;border-top:1px solid #cbd5e1;font-size:13px;">
-      <a href="{{ url_for('admin_dashboard') }}" style="color:#1d4ed8;font-weight:800;text-decoration:none;">管理者画面へ</a>
+    <div class="menu-trigger-row">
+      <button type="button" class="hamburger-btn" onclick="toggleDrawer(true)" aria-label="メニュー">☰</button>
+      <a class="back-gacha-btn" href="{url_for('gacha_page')}">ガチャ画面へ戻る</a>
     </div>
-  </aside>
-
-  <div class="page-wrap">
-    <div class="header-row">
-      <div class="arrow-banner">{{ page_title }}</div>
-      """ + stat_html + """
-    </div>
-
-    <div class="menu-trigger-wrap">
-      <button type="button" class="hamburger-lines" aria-label="メニュー" onclick="openSideMenu()">
-        <span></span><span></span><span></span>
-      </button>
-      <div class="top-actions">
-        """ + back_html + """
-        """ + ev_html + """
-      </div>
-    </div>
-
-    """ + content_html + """
+    {flash_html}
+    {body_html}
   </div>
 
-  <nav class="bottom-bar">
-    <a class="bottom-btn" href="{{ url_for('ticket_page') }}">チケット交換</a>
-    <a class="bottom-btn" href="{{ url_for('index') }}">ガチャ画面</a>
-    <a class="bottom-btn" href="{{ url_for('home_page') }}">ホーム</a>
+  <div id="drawerBackdrop" class="drawer-backdrop" onclick="if(event.target===this)toggleDrawer(false)">
+    <div class="drawer-panel">
+      <div style="text-align:right;">
+        <button type="button" onclick="toggleDrawer(false)" style="background:none;border:none;font-size:32px;color:#4f7cff;font-weight:900;cursor:pointer;">✕</button>
+      </div>
+      <a class="drawer-link" href="{url_for('gacha_page')}">ガチャ画面</a>
+      <a class="drawer-link" href="{url_for('home_page')}">ホーム・ランキング</a>
+      <a class="drawer-link" href="{url_for('profile_page')}">画面のカスタマイズ・情報変更</a>
+      <a class="drawer-link" href="{url_for('collection_page')}">図鑑・ガチャ履歴</a>
+      <a class="drawer-link" href="{url_for('tickets_page')}">チケット交換</a>
+      <a class="drawer-link" href="{url_for('chat_page')}">チャット</a>
+      <a class="drawer-link" href="{url_for('inquiry_page')}">お問い合わせ</a>
+      <a class="drawer-link" href="{url_for('question_page')}">質問箱</a>
+      <a class="drawer-link" href="{url_for('notices_page')}">お知らせ</a>
+      {event_drawer_html}
+      <a class="drawer-link" href="{url_for('admin_page')}">管理者画面</a>
+    </div>
+  </div>
+
+  <nav class="bottom-nav">
+    <a class="nav-tile {'active' if active_nav == 'tickets' else ''}" href="{url_for('tickets_page')}">チケット交換</a>
+    <a class="nav-tile {'active' if active_nav == 'collection' else ''}" href="{url_for('collection_page')}">図鑑・履歴</a>
+    <a class="nav-tile {'active' if active_nav == 'home' else ''}" href="{url_for('home_page')}">ホーム</a>
   </nav>
 
   <script>
-    const THEME_KEY = "yoyo_theme_v2";
-    const BG_KEY = "yoyo_custom_bg_v2";
-    function setTheme(name) {
-      document.body.setAttribute("data-theme", name);
-      try { localStorage.setItem(THEME_KEY, name); } catch (e) {}
-    }
-    function applyCustomBg(input) {
-      const file = input.files && input.files[0];
-      if (!file) return;
-      const reader = new FileReader();
-      reader.onload = function(ev) {
-        const layer = document.getElementById("customBgLayer");
-        layer.style.backgroundImage = `url(${ev.target.result})`;
-        layer.style.display = "block";
-        try { localStorage.setItem(BG_KEY, ev.target.result); } catch (e) {}
-      };
-      reader.readAsDataURL(file);
-    }
-    function clearCustomBg() {
-      const layer = document.getElementById("customBgLayer");
-      layer.style.display = "none"; layer.style.backgroundImage = "";
-      try { localStorage.removeItem(BG_KEY); } catch (e) {}
-    }
-    function openSideMenu() {
-      document.getElementById("sideBackdrop").classList.add("open");
-      document.getElementById("sideMenu").classList.add("open");
-    }
-    function closeSideMenu() {
-      document.getElementById("sideBackdrop").classList.remove("open");
-      document.getElementById("sideMenu").classList.remove("open");
-    }
-    function openSubPanel(id) {
-      document.querySelectorAll(".sub-panel").forEach(p => p.classList.remove("open"));
-      const el = document.getElementById("panel-" + id);
-      if (el) el.classList.add("open");
-    }
-    (function initAppearance() {
-      try {
-        setTheme(localStorage.getItem(THEME_KEY) || "royal");
-        const savedBg = localStorage.getItem(BG_KEY);
-        if (savedBg) {
-          const layer = document.getElementById("customBgLayer");
-          layer.style.backgroundImage = `url(${savedBg})`;
-          layer.style.display = "block";
-        }
-      } catch (e) {}
-    })();
+    function toggleDrawer(open) {{
+      const el = document.getElementById("drawerBackdrop");
+      if (!el) return;
+      if (open) el.classList.add("open");
+      else el.classList.remove("open");
+    }}
   </script>
-  """ + extra_script + """
 </body>
-</html>
-""",
-        user=user,
-        page_title=page_title,
-    )
+</html>"""
 
 
-@app.route("/api/sync_points", methods=["POST"])
-def api_sync_points():
-    data = request.get_json(silent=True) or {}
-    if data.get("token") != SYNC_TOKEN:
-        return jsonify({"error": "invalid token"}), 403
-
-    clean_pts = {}
-    for uname, pt in (data.get("user_points") or {}).items():
-        try:
-            clean_pts[str(uname)] = max(0, int(pt))
-        except Exception:
-            clean_pts[str(uname)] = 0
-
-    state_obj = {
-        "known_users": list(data.get("known_users") or []),
-        "user_points": clean_pts,
-        "user_registered_dates": dict(data.get("user_registered_dates") or {}),
-        "recent_memories": list(data.get("recent_memories") or [])[-30:],
-        "synced_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-    }
-    save_synced_yoyo_state(state_obj)
-
-    codes_map = dict(get_issued_codes())
-    changed = False
-    for _, info in codes_map.items():
-        lname = (info or {}).get("listener_name")
-        if lname and lname in clean_pts:
-            if info.get("points") != clean_pts[lname]:
-                info["points"] = clean_pts[lname]
-                info["updated_at"] = state_obj["synced_at"]
-                changed = True
-    if changed:
-        save_issued_codes(codes_map)
-
-    current_u = get_current_user()
-    if current_u:
-        target = current_u.get("linked_listener") or current_u.get("username")
-        if target in clean_pts:
-            current_u["points"] = clean_pts[target]
-            current_u["total_points"] = max(int(current_u.get("total_points", 0) or 0), clean_pts[target])
-            save_user_data(current_u)
-
-    return jsonify({"status": "ok", "user_count": len(clean_pts), "synced_at": state_obj["synced_at"]})
+@app.route("/loading")
+def loading_page():
+    next_url = request.args.get("next") or url_for("gacha_page")
+    return f"""<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>LOWDING...</title>
+  <meta http-equiv="refresh" content="1;url={next_url}">
+  <style>
+    body {{
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background:
+        repeating-linear-gradient(45deg, rgba(125,211,252,0.18) 0 2px, transparent 2px 54px),
+        repeating-linear-gradient(-45deg, rgba(125,211,252,0.18) 0 2px, transparent 2px 54px),
+        linear-gradient(180deg, #0b2a78 0%, #5b87e5 100%);
+      color: #ffffff;
+      font-family: "Hiragino Kaku Gothic ProN", sans-serif;
+    }}
+    .loading-text {{
+      font-size: 30px;
+      font-weight: 900;
+      letter-spacing: 2px;
+    }}
+  </style>
+</head>
+<body>
+  <div class="loading-text">LOWDING...</div>
+</body>
+</html>"""
 
 
-@app.route("/")
+@app.route("/", methods=["GET", "POST"])
 def index():
-    user = get_current_user()
-    if not user:
-        return redirect(url_for("setup_user"))
-    pickups = get_pickups()
-    content = """
-    <div class="gacha-stage">
-      <div class="slant-tabs">
-        <button type="button" class="slant-tab active" id="tab0" onclick="selectSlot(0)">PU 1</button>
-        <button type="button" class="slant-tab alt" id="tab1" onclick="selectSlot(1)">PU 2</button>
-        <button type="button" class="slant-tab third" id="tab2" onclick="selectSlot(2)">PU 3</button>
-      </div>
-      <div class="pickup-card">
-        <div class="period-ribbon" id="periodBadge">期間</div>
-        <div id="slideDisplay" style="width:100%;"></div>
-      </div>
-    </div>
-
-    <div class="spin-row">
-      <button type="button" class="spin-pill" onclick="runSpin(1)">1回まわす 100p</button>
-      <button type="button" class="spin-pill" onclick="runSpin(11)">11回まわす 1000p</button>
-    </div>
-
-    <div id="spinResultCard" class="blue-frame" style="display:none;margin-top:16px;">
-      <div id="spinResultTitle" style="font-size:16px;font-weight:900;margin-bottom:8px;"></div>
-      <div id="spinResultList" style="display:flex;flex-wrap:wrap;gap:8px;"></div>
-    </div>
-    """
-    extra_js = """
-    <script>
-      const PICKUPS = """ + json.dumps(pickups, ensure_ascii=False) + """;
-      let curSlot = 0;
-
-      function renderSlot() {
-        curSlot = ((curSlot % PICKUPS.length) + PICKUPS.length) % PICKUPS.length;
-        const p = PICKUPS[curSlot];
-        document.getElementById("periodBadge").innerHTML = "期間 " + p.period;
-        let bodyHtml = `<div style="font-size:18px;font-weight:900;margin-bottom:8px;">${p.title}</div>`;
-        if (p.image_data) {
-          bodyHtml += `<img src="${p.image_data}" alt="${p.title}" style="max-width:100%;max-height:220px;border-radius:14px;object-fit:contain;" />`;
-        } else {
-          bodyHtml += `<div style="padding:36px 12px;background:rgba(255,255,255,0.65);border-radius:14px;font-weight:800;">画像未設定（管理画面から追加可能）</div>`;
-        }
-        document.getElementById("slideDisplay").innerHTML = bodyHtml;
-        [0, 1, 2].forEach(i => document.getElementById("tab" + i).classList.toggle("active", i === curSlot));
-      }
-
-      function selectSlot(i) { curSlot = i; renderSlot(); }
-
-      async function runSpin(cnt) {
-        const res = await fetch("/api/spin", {
-          method: "POST",
-          headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({count: cnt, slot: curSlot + 1})
-        });
-        const data = await res.json();
-        const card = document.getElementById("spinResultCard");
-        card.style.display = "block";
-        if (!res.ok) {
-          document.getElementById("spinResultTitle").textContent = data.error || "エラーが発生しました";
-          document.getElementById("spinResultList").innerHTML = "";
-          return;
-        }
-        document.getElementById("uiPoints").textContent = "所持ポイント: " + data.points + "p";
-        document.getElementById("uiTickets").textContent = "所持チケット: " + data.tickets + "枚";
-        document.getElementById("spinResultTitle").textContent = data.slot_title + " / " + cnt + "連 結果";
-        document.getElementById("spinResultList").innerHTML = (data.results || [])
-          .map(r => `<span style="background:#ffffff;color:#090d16;padding:6px 10px;border-radius:8px;font-weight:800;font-size:13px;">[${r.rarity}] ${r.name}</span>`)
-          .join("");
-      }
-
-      renderSlot();
-    </script>
-    """
-    return render_shell(user, "汀のガチャ部屋", content, extra_script=extra_js, show_back_gacha=False)
-
-
-@app.route("/setup", methods=["GET", "POST"])
-def setup_user():
     msg = ""
     if request.method == "POST":
         username = (request.form.get("username") or "").strip()
         password = (request.form.get("password") or "").strip()
-        login_code = (request.form.get("login_code") or "").strip().upper()
+        login_code = (request.form.get("login_code") or "").strip()
+
         if not username or not password:
             msg = "ユーザー名とパスワードを入力してください。"
         else:
-            code_row = lookup_login_code(login_code)
-            linked_points = int(code_row.get("points", 0)) if code_row else 0
-            linked_listener = (code_row or {}).get("listener_name", "")
-            session.permanent = True
-            session["user"] = username
-            session["pw_plain_hint"] = password
-            session["login_code"] = login_code
-            session["linked_listener"] = linked_listener
-            session["fb_points"] = linked_points
-            session["fb_tickets"] = 0
-            session["fb_total_points"] = linked_points
-            if sb_configured():
-                existing = sb_get("users", {"username": f"eq.{username}", "select": "*"})
-                if existing:
-                    sb_patch("users", "username", username, {"points": linked_points, "monthly_points": linked_points})
-                else:
-                    sb_post("users", {"username": username, "points": linked_points, "tickets": 0, "monthly_points": linked_points, "collection": []})
-            return redirect(url_for("index"))
+            users = sb_get("users")
+            matched = None
+            for u in users:
+                u_name = (u.get("name") or "").strip()
+                u_pin = str(u.get("pin") or "").strip()
+                if u_name == username and (not u_pin or u_pin == password or not login_code):
+                    matched = u
+                    break
 
-    form_html = f"""
-    {"<div style='background:#fef08a;color:#090d16;padding:10px;border-radius:10px;font-weight:800;margin-bottom:12px;'>" + msg + "</div>" if msg else ""}
-    <form method="post" class="blue-frame">
-      <div style="font-size:17px;font-weight:900;margin-bottom:6px;">ユーザー名</div>
-      <input type="text" name="username" class="input-box" required />
-      <div style="font-size:17px;font-weight:900;margin-bottom:6px;">パスワード</div>
-      <input type="password" name="password" class="input-box" required />
-      <div style="font-size:17px;font-weight:900;margin-bottom:6px;">ログインコード</div>
-      <input type="text" name="login_code" class="input-box" placeholder="例: YOYO-A1B2C3" />
-      <button type="submit" style="width:100%;background:#93c5fd;color:#090d16;border:none;border-radius:12px;padding:12px;font-size:16px;font-weight:900;cursor:pointer;">
-        登録してはじめる
+            if matched:
+                patch_data = {"pin": password}
+                if login_code and str(matched.get("pin")) != login_code:
+                    # 発行済みコード（pin または token）と一致するか確認
+                    if login_code not in (str(matched.get("pin", "")), str(matched.get("token", ""))):
+                        msg = "ログインコードが一致しません。わからない人は汀にきいてね！"
+                if not msg:
+                    sb_patch("users", {"id": f"eq.{matched['id']}"}, patch_data)
+                    session["user_id"] = matched["id"]
+                    return redirect(url_for("loading_page", next=url_for("gacha_page")))
+            else:
+                if not login_code:
+                    msg = "ログインコードを入力してください。わからない人は汀にきいてね！"
+                else:
+                    code_matched = None
+                    for u in users:
+                        if login_code in (str(u.get("pin", "")), str(u.get("token", ""))):
+                            code_matched = u
+                            break
+                    if code_matched:
+                        sb_patch(
+                            "users",
+                            {"id": f"eq.{code_matched['id']}"},
+                            {"name": username, "pin": password},
+                        )
+                        session["user_id"] = code_matched["id"]
+                        return redirect(url_for("loading_page", next=url_for("gacha_page")))
+                    else:
+                        msg = "ログインコードが一致しません。わからない人は汀にきいてね！"
+
+    user = get_current_user()
+    if user and request.args.get("force_login") != "1":
+        return redirect(url_for("gacha_page"))
+
+    body = f"""
+    <div class="hero-white-text">
+      <div style="font-size:26px;margin-bottom:6px;">汀のガチャ部屋へようこそ</div>
+      <div style="font-size:17px;line-height:1.5;margin-bottom:16px;">1度ログインすると2度目からログインの\n必要はありません！</div>
+    </div>
+    <div class="panel-card">
+      <form method="post">
+        <label class="field-label" for="username">ユーザー名</label>
+        <input id="username" name="username" type="text" placeholder="好きな名前を入力してください！">
+
+        <label class="field-label" for="password">パスワード</label>
+        <input id="password" name="password" type="password" placeholder="好きなパスワードを入力してください！">
+
+        <label class="field-label" for="login_code">汀からのログインコード</label>
+        <div class="field-sub">これがないとポイントの反映ができません。\nわからない人は汀にきいてね！</div>
+        <input id="login_code" name="login_code" type="text" placeholder="ログインコードを入力してください！">
+
+        <button type="submit" class="btn-primary">ログイン・設定する！</button>
+      </form>
+      <div style="text-align:center;margin-top:18px;">
+        <div class="field-sub">↓よくわからないときはこちらから↓</div>
+        <a href="{url_for('inquiry_page')}" style="display:inline-block;background:#ffffff;color:#4f7cff;font-weight:900;text-decoration:none;padding:12px 26px;border-radius:14px;">お問い合わせ</a>
+      </div>
+    </div>
+    """
+    return render_shell("ユーザー設定画面", body, user=None, active_nav="", show_pills=False, msg=msg)
+
+
+@app.route("/gacha", methods=["GET", "POST"])
+def gacha_page():
+    user = get_current_user()
+    pickups = get_pickups_config()
+    pickup_id = request.args.get("pickup") or request.form.get("pickup") or "1"
+    if pickup_id not in ("1", "2", "3"):
+        pickup_id = "1"
+
+    all_items = sb_get("gacha_items")
+    pool = [it for it in all_items if str(it.get("pickup", "1")) == pickup_id]
+    if not pool:
+        pool = all_items
+
+    msg = ""
+    drawn_items = []
+    if request.method == "POST":
+        if not user:
+            return redirect(url_for("index"))
+        spin_count = int(request.form.get("spin_count", "1"))
+        cost = 1000 if spin_count == 11 else 100
+        if int(user["points"]) < cost:
+            msg = f"ポイントが足りません（必要：{cost}p / 所持：{user['points']}p）。"
+        elif not pool:
+            msg = "このピックアップ枠には景品が登録されていません。"
+        else:
+            new_pts = int(user["points"]) - cost
+            sb_patch("users", {"id": f"eq.{user['id']}"}, {"points": new_pts})
+            inv_rows = sb_get("user_inventory", {"user_id": f"eq.{user['id']}"})
+            inv_map = {str(r.get("item_id")): r for r in inv_rows}
+
+            weights = [max(1, int(it.get("weight", 10))) for it in pool]
+            for _ in range(spin_count):
+                chosen = random.choices(pool, weights=weights, k=1)[0]
+                drawn_items.append(chosen)
+                item_id = chosen["id"]
+                existing = inv_map.get(str(item_id))
+                if existing:
+                    new_cnt = int(existing.get("count", 0)) + 1
+                    sb_patch("user_inventory", {"id": f"eq.{existing['id']}"}, {"count": new_cnt})
+                    existing["count"] = new_cnt
+                else:
+                    created = sb_insert(
+                        "user_inventory",
+                        {"user_id": user["id"], "item_id": item_id, "count": 1},
+                    )
+                    if created:
+                        inv_map[str(item_id)] = created[0]
+                if chosen.get("tier") == "hit":
+                    send_gmail_notice(
+                        f"【当たり報告】{user['name']}さんが {chosen['name']} を獲得！",
+                        f"ユーザー：{user['name']}（ID:{user['id']}）\nピックアップ：Pick UP {pickup_id}\n景品：{chosen['name']}（{chosen.get('rarity', 'SSR')}）",
+                    )
+            user = get_current_user()
+            names_str = "、".join([f"{d['name']}({d.get('rarity','R')})" for d in drawn_items])
+            msg = f"{spin_count}回ガチャ結果：{names_str}"
+
+    cur_pickup = pickups.get(pickup_id, {"title": f"Pick UP {pickup_id}", "period": "", "image": ""})
+    img_html = (
+        f'<img src="{cur_pickup["image"]}" alt="ガチャ内容画像" style="max-width:100%;max-height:280px;border-radius:14px;">'
+        if cur_pickup.get("image")
+        else '<div style="color:#b91c1c;font-weight:800;font-size:18px;">ガチャの内容画像</div>'
+    )
+    event_btn = get_active_event_button()
+    event_html = (
+        f'<div style="margin:0 14px 16px;"><a class="btn-primary" href="{event_btn["url"]}" target="_blank" rel="noopener">{event_btn["label"]}</a></div>'
+        if event_btn
+        else ""
+    )
+
+    body = f"""
+    <div style="display:flex;gap:10px;align-items:stretch;padding:0 12px 16px;">
+      <div style="display:flex;flex-direction:column;gap:14px;width:92px;flex-shrink:0;">
+        <a href="{url_for('gacha_page', pickup='1')}" style="background:#f9a8d4;color:#050a18;text-decoration:none;font-weight:900;padding:24px 6px;text-align:center;writing-mode:vertical-rl;border-radius:6px;{'outline:3px solid #fff;' if pickup_id=='1' else ''}">Pick UP 1</a>
+        <a href="{url_for('gacha_page', pickup='2')}" style="background:#ddd6fe;color:#050a18;text-decoration:none;font-weight:900;padding:24px 6px;text-align:center;writing-mode:vertical-rl;border-radius:6px;{'outline:3px solid #fff;' if pickup_id=='2' else ''}">Pick UP 2</a>
+        <a href="{url_for('gacha_page', pickup='3')}" style="background:#c7d2fe;color:#050a18;text-decoration:none;font-weight:900;padding:24px 6px;text-align:center;writing-mode:vertical-rl;border-radius:6px;{'outline:3px solid #fff;' if pickup_id=='3' else ''}">Pick UP 3</a>
+      </div>
+
+      <div class="panel-card" style="flex:1;margin:0;position:relative;min-height:330px;display:flex;align-items:center;justify-content:center;">
+        <div style="position:absolute;top:-6px;right:14px;background:linear-gradient(180deg,#8b5cf6,#38bdf8);color:#050a18;font-weight:900;font-size:13px;padding:12px 12px 18px;clip-path:polygon(0 0,100% 0,100% 78%,50% 100%,0 78%);text-align:center;">
+          ピックアップ期間表示\n{cur_pickup.get("period") or ""}
+        </div>
+        {img_html}
+      </div>
+    </div>
+
+    {event_html}
+
+    <form method="post" style="display:grid;grid-template-columns:1fr 1fr;gap:12px;padding:0 14px 16px;">
+      <input type="hidden" name="pickup" value="{pickup_id}">
+      <button type="submit" name="spin_count" value="1" style="background:#bfd7ff;border:none;border-radius:999px;box-shadow:0 5px 0 #fde68a;padding:14px 8px;font-weight:900;font-size:16px;color:#050a18;cursor:pointer;">
+        1回まわす\n100p
+      </button>
+      <button type="submit" name="spin_count" value="11" style="background:#bfd7ff;border:none;border-radius:999px;box-shadow:0 5px 0 #fde68a;padding:14px 8px;font-weight:900;font-size:16px;color:#050a18;cursor:pointer;">
+        11回まわす\n1000p
       </button>
     </form>
     """
-    return render_shell(None, "ユーザー設定画面", form_html)
+    return render_shell("汀のガチャ部屋", body, user=user, active_nav="", show_pills=True, msg=msg)
 
 
-@app.route("/api/spin", methods=["POST"])
-def api_spin():
+@app.route("/home")
+def home_page():
     user = get_current_user()
-    if not user:
-        return jsonify({"error": "ユーザー設定を完了してください"}), 401
-    payload = request.get_json(silent=True) or {}
-    cnt = int(payload.get("count", 1) or 1)
-    slot_num = int(payload.get("slot", 1) or 1)
-    if cnt not in (1, 11):
-        return jsonify({"error": "1回または11回を指定してください"}), 400
+    ranking = build_cumulative_ranking()
+    rank_rows_html = ""
+    for item in ranking[:10]:
+        rank_rows_html += f"""
+        <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 4px;color:#ffffff;font-weight:900;font-size:20px;">
+          <div style="display:flex;align-items:center;gap:14px;">
+            <span class="rank-star">{item['rank']}位</span>
+            <span>{item['name']}</span>
+          </div>
+          <span>{item['cumulative_points']}p</span>
+        </div>
+        """
+    if not rank_rows_html:
+        rank_rows_html = '<div style="color:#ffffff;text-align:center;font-weight:800;">ランキングデータはまだありません。</div>'
 
-    cost = 100 if cnt == 1 else 1000
-    pts = int(user.get("points", 0) or 0)
-    if pts < cost:
-        return jsonify({"error": f"ポイントが足りません（必要: {cost}p / 所持: {pts}p）"}), 400
-
-    pickups = get_pickups()
-    target_pk = pickups[max(0, min(2, slot_num - 1))]
-    prizes = target_pk.get("prizes") or DEFAULT_PICKUPS[0]["prizes"]
-    results = [draw_once(prizes) for _ in range(cnt)]
-    earned_tickets = sum(1 for r in results if r.get("tier") == "miss")
-
-    user["points"] = pts - cost
-    user["tickets"] = int(user.get("tickets", 0) or 0) + earned_tickets
-    user["total_points"] = max(int(user.get("total_points", 0) or 0), pts)
-    col = list(user.get("collection") or []) + [r["name"] for r in results]
-    user["collection"] = col
-    save_user_data(user)
-
-    return jsonify(
-        {
-            "slot_title": target_pk.get("title"),
-            "points": user["points"],
-            "tickets": user["tickets"],
-            "results": results,
-        }
+    uname = user["name"] if user else "ユーザー名"
+    cur_rank_text = f"{user['rank']}位" if user and user.get("rank") else "0位"
+    cur_cum_text = f"{user['cumulative_points']}p" if user else "0p"
+    avatar_html = (
+        f'<img src="{user["avatar_url"]}" alt="アイコン" style="width:132px;height:132px;border-radius:50%;object-fit:cover;">'
+        if user and user.get("avatar_url")
+        else '<div style="width:132px;height:132px;border-radius:50%;background:#cbd5e1;display:flex;align-items:center;justify-content:center;text-align:center;padding:10px;font-size:13px;font-weight:800;color:#0f172a;">アイコン\nユーザーがライブラリまたはファイルから設定</div>'
     )
 
+    body = f"""
+    <div style="display:flex;flex-direction:column;align-items:center;padding:6px 16px 14px;">
+      {avatar_html}
+      <div style="color:#ffffff;font-size:28px;font-weight:900;margin-top:10px;">{uname}</div>
+      <div style="display:flex;align-items:center;gap:16px;color:#ffffff;font-size:22px;font-weight:900;margin-top:8px;">
+        <span>現在順位</span>
+        <span>{cur_cum_text}</span>
+        <span>{cur_rank_text}</span>
+      </div>
+    </div>
 
-@app.route("/tickets", methods=["GET", "POST"])
-def ticket_page():
+    <div style="padding:8px 16px 20px;">
+      <div style="color:#ffffff;font-size:26px;font-weight:900;text-align:center;margin-bottom:14px;">累計ギフトランキング</div>
+      {rank_rows_html}
+    </div>
+    """
+    return render_shell("ホーム", body, user=user, active_nav="home", show_pills=True)
+
+
+@app.route("/profile", methods=["GET", "POST"])
+def profile_page():
     user = get_current_user()
-    if not user:
-        return redirect(url_for("setup_user"))
     msg = ""
-    auto_chat_notice = False
-    items = get_ticket_items()
-
     if request.method == "POST":
-        item_id = (request.form.get("item_id") or "").strip()
-        target = next((x for x in items if str(x.get("id")) == item_id), None)
-        cur_tix = int(user.get("tickets", 0) or 0)
-        cost = int(target.get("cost") or 0) if target else 0
-        if target and cur_tix >= cost:
-            user["tickets"] = cur_tix - cost
-            col = list(user.get("collection") or [])
-            col.append(target.get("title") or "交換景品")
-            user["collection"] = col
-            save_user_data(user)
-            user = get_current_user()
-            msg = f"「{target.get('title')}」を交換しました。"
-            if target.get("need_chat"):
-                append_chat_message(
-                    user.get("username") or "ゲスト",
-                    "system",
-                    f"【自動チャット開始】{user.get('username')} さんが「{target.get('title')}」を交換しました。",
-                    system_auto=True,
-                )
-                auto_chat_notice = True
-        else:
-            msg = "チケットが足りません。"
+        if not user:
+            return redirect(url_for("index"))
+        new_name = (request.form.get("username") or "").strip() or user["name"]
+        new_pass = (request.form.get("password") or "").strip()
+        new_avatar = (request.form.get("avatar_url") or "").strip()
+        patch = {"name": new_name}
+        if new_pass:
+            patch["pin"] = new_pass
+        if new_avatar:
+            patch["avatar_url"] = new_avatar
+        sb_patch("users", {"id": f"eq.{user['id']}"}, patch)
+        user = get_current_user()
+        msg = "ユーザー情報を変更しました！"
 
-    chat_banner = ""
-    if auto_chat_notice:
-        chat_banner = """
-        <div style="background:#fef08a;color:#090d16;border:2px solid #090d16;border-radius:14px;padding:12px;margin-bottom:12px;font-weight:900;">
-          チャット必須の景品です。チャットが自動で開始されました。
-          <div style="margin-top:8px;">
-            <a href="/chat" style="display:inline-block;background:#1d4ed8;color:#fff;padding:8px 14px;border-radius:10px;text-decoration:none;font-size:13px;">チャット欄へ進む</a>
-          </div>
+    uname = user["name"] if user else "ユーザー名"
+    avatar_html = (
+        f'<img src="{user["avatar_url"]}" alt="アイコン" style="width:132px;height:132px;border-radius:50%;object-fit:cover;">'
+        if user and user.get("avatar_url")
+        else '<div style="width:132px;height:132px;border-radius:50%;background:#cbd5e1;display:flex;align-items:center;justify-content:center;text-align:center;padding:10px;font-size:13px;font-weight:800;color:#0f172a;">アイコン\nユーザーがライブラリまたはファイルから設定</div>'
+    )
+
+    body = f"""
+    <div style="display:flex;flex-direction:column;align-items:center;padding:4px 16px 12px;">
+      {avatar_html}
+      <div style="color:#ffffff;font-size:28px;font-weight:900;margin-top:10px;">{uname}</div>
+    </div>
+
+    <div class="panel-card">
+      <div class="panel-title">情報変更</div>
+      <form method="post">
+        <label class="field-label" for="username">ユーザー名</label>
+        <input id="username" name="username" type="text" value="{uname}" placeholder="好きな名前を入力してください！">
+
+        <label class="field-label" for="password">パスワード</label>
+        <input id="password" name="password" type="password" placeholder="好きなパスワードを入力してください！">
+
+        <label class="field-label" for="avatar_url">アイコン画像URL（任意）</label>
+        <input id="avatar_url" name="avatar_url" type="text" value="{user.get('avatar_url','') if user else ''}" placeholder="https://...">
+
+        <button type="submit" class="btn-primary">変更する！</button>
+      </form>
+    </div>
+    """
+    return render_shell("ホーム", body, user=user, active_nav="home", show_pills=True, msg=msg)
+
+
+@app.route("/collection")
+def collection_page():
+    user = get_current_user()
+    show_all = request.args.get("all") == "1"
+    items_map = {str(it["id"]): it for it in sb_get("gacha_items")}
+    inv_rows = sb_get("user_inventory", {"user_id": f"eq.{user['id']}"}) if user else []
+    display_rows = inv_rows if show_all else inv_rows[:4]
+
+    cards_html = ""
+    for r in display_rows:
+        it = items_map.get(str(r.get("item_id")), {})
+        name = it.get("name", "景品")
+        rarity = it.get("rarity", "R")
+        cnt = r.get("count", 1)
+        cards_html += f"""
+        <div style="background:#cbd5e1;border-radius:10px;padding:12px;text-align:center;min-height:150px;display:flex;flex-direction:column;justify-content:space-between;">
+          <div style="font-weight:800;color:#0f172a;">{name}\n({rarity} / ×{cnt})</div>
+          <div style="color:#ffffff;font-weight:900;font-size:15px;">獲得日時を表示</div>
+        </div>
+        <div style="color:#ffffff;font-weight:900;font-size:18px;text-align:center;margin-top:6px;">獲得済み</div>
+        """
+
+    if not cards_html:
+        cards_html = """
+        <div style="background:#cbd5e1;border-radius:10px;padding:16px;text-align:center;min-height:150px;display:flex;flex-direction:column;justify-content:space-between;">
+          <div style="font-weight:800;color:#0f172a;">画像</div>
+          <div style="color:#ffffff;font-weight:900;font-size:16px;">獲得日時を表示</div>
+        </div>
+        <div style="background:#cbd5e1;border-radius:10px;padding:16px;text-align:center;min-height:150px;display:flex;flex-direction:column;justify-content:center;">
+          <div style="font-weight:800;color:#0f172a;">画像</div>
         </div>
         """
 
-    cards = "".join(
-        [
-            f"""
-            <form method="post" class="blue-frame" style="margin-bottom:14px;">
-              <input type="hidden" name="item_id" value="{it.get('id')}" />
-              {f"<img src='{it.get('image_data')}' alt='{it.get('title')}' style='max-width:100%;max-height:160px;border-radius:12px;margin-bottom:10px;object-fit:contain;' />" if it.get("image_data") else ""}
-              <div style="font-size:18px;font-weight:900;">{it.get('title')}</div>
-              <div style="font-size:13px;font-weight:700;margin:6px 0 8px;">{it.get('desc')}</div>
-              <div style="font-size:12px;font-weight:800;margin-bottom:10px;">
-                必要チケット: {it.get('cost')}枚 {"/ チャット必須" if it.get("need_chat") else ""}
-              </div>
-              <button type="submit" style="background:#c9defc;color:#090d16;border:none;border-radius:999px;padding:10px 18px;font-weight:900;box-shadow:3px 4px 0 #fde68a;cursor:pointer;">
-                交換する {it.get('cost')}枚
-              </button>
-            </form>
-            """
-            for it in items
-        ]
-    )
-    msg_banner = f"<div style='background:#fef08a;color:#090d16;padding:10px;border-radius:10px;font-weight:800;margin-bottom:12px;'>{msg}</div>" if msg else ""
-    return render_shell(user, "チケット交換", f"{msg_banner}{chat_banner}{cards}")
+    all_link = url_for("collection_page", all="0" if show_all else "1")
+    all_label = "一部表示" if show_all else "すべて表示"
+
+    body = f"""
+    <div style="color:#ffffff;font-size:26px;font-weight:900;text-align:center;margin-bottom:10px;">ガチャ履歴</div>
+    <div style="margin:0 16px 14px;background:#ffffff;border-radius:18px;padding:16px;text-align:center;">
+      <div style="font-weight:800;font-size:15px;color:#0f172a;">このエリアはスクロール式</div>
+      <div style="text-align:right;margin-top:10px;">
+        <a href="{all_link}" style="color:#0f172a;font-size:13px;font-weight:800;text-decoration:none;">{all_label}</a>
+      </div>
+    </div>
+    <div style="border-top:2px solid #ffffff;margin:0 16px 16px;position:relative;">
+      <span style="position:absolute;left:0;top:-6px;width:10px;height:10px;border-radius:50%;background:#ffffff;"></span>
+      <span style="position:absolute;right:0;top:-6px;width:10px;height:10px;border-radius:50%;background:#ffffff;"></span>
+    </div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;padding:0 16px 20px;">
+      {cards_html}
+    </div>
+    """
+    return render_shell("図鑑", body, user=user, active_nav="collection", show_pills=True)
+
+
+@app.route("/tickets", methods=["GET", "POST"])
+def tickets_page():
+    user = get_current_user()
+    products = sb_get("ticket_products")
+    msg = ""
+
+    if request.method == "POST":
+        if not user:
+            return redirect(url_for("index"))
+        prod_id = request.form.get("product_id")
+        prod = next((p for p in products if str(p.get("id")) == str(prod_id)), None)
+        if prod:
+            cost = int(prod.get("cost", 1))
+            if int(user["tickets"]) < cost:
+                msg = f"チケットが足りません（必要：{cost}枚 / 所持：{user['tickets']}枚）。"
+            else:
+                new_pts = max(0, int(user["points"]) - cost * 100)
+                sb_patch("users", {"id": f"eq.{user['id']}"}, {"points": new_pts})
+                if prod.get("requires_chat"):
+                    existing_chats = sb_get("chats", {"user_id": f"eq.{user['id']}"})
+                    active_chat = next((c for c in existing_chats if not c.get("hidden_for_user")), None)
+                    if active_chat:
+                        chat_id = active_chat["id"]
+                    else:
+                        created = sb_insert(
+                            "chats",
+                            {
+                                "user_id": user["id"],
+                                "user_name": user["name"],
+                                "product_title": prod.get("title", "交換商品"),
+                                "hidden_for_user": False,
+                            },
+                        )
+                        chat_id = created[0]["id"] if created else 1
+                    sb_insert(
+                        "chat_messages",
+                        {
+                            "chat_id": chat_id,
+                            "sender": "system",
+                            "text": f"「{prod.get('title')}」の交換によりチャットが開始されました。",
+                        },
+                    )
+                    user = get_current_user()
+                    return redirect(url_for("chat_page", chat_id=chat_id))
+                user = get_current_user()
+                msg = f"「{prod.get('title')}」を交換しました！"
+
+    rows_html = ""
+    for p in products:
+        cost = int(p.get("cost", 1))
+        img_box = (
+            f'<img src="{p["image"]}" alt="{p.get("title","")}" style="width:150px;height:150px;object-fit:cover;background:#cbd5e1;">'
+            if p.get("image")
+            else '<div style="width:150px;height:150px;background:#cbd5e1;display:flex;align-items:center;justify-content:center;font-weight:800;color:#0f172a;flex-shrink:0;">画像</div>'
+        )
+        rows_html += f"""
+        <form method="post" style="display:flex;gap:14px;align-items:center;padding:0 16px 22px;">
+          {img_box}
+          <div style="flex:1;color:#ffffff;font-weight:900;">
+            <div style="font-size:22px;">{p.get('title', '題名')}</div>
+            <div style="font-size:18px;margin:6px 0 12px;">{p.get('description', '説明文')}</div>
+            <input type="hidden" name="product_id" value="{p.get('id')}">
+            <button type="submit" style="background:#c4f8ff;border:none;border-radius:999px;box-shadow:0 5px 0 #fde68a;padding:12px 24px;font-weight:900;font-size:16px;color:#050a18;cursor:pointer;">
+              交換する！\n{cost}p
+            </button>
+          </div>
+        </form>
+        """
+
+    if not rows_html:
+        rows_html = '<div style="color:#ffffff;text-align:center;font-weight:800;padding:24px;">現在登録されている交換商品はありません。</div>'
+
+    return render_shell("チケット交換", rows_html, user=user, active_nav="tickets", show_pills=True, msg=msg)
 
 
 @app.route("/chat", methods=["GET", "POST"])
 def chat_page():
     user = get_current_user()
-    if not user:
-        return redirect(url_for("setup_user"))
+    is_admin = bool(session.get("is_admin"))
+    chat_id_param = request.args.get("chat_id") or request.form.get("chat_id")
+    all_chats = sb_get("chats")
+    all_msgs = sb_get("chat_messages")
 
-    st = get_chat_state()
     if request.method == "POST":
-        body = (request.form.get("chat_text") or "").strip()
-        if body:
-            append_chat_message(user.get("username") or "ゲスト", "user", body, system_auto=False)
-            st = get_chat_state()
+        action = request.form.get("action", "send")
+        target_chat_id = request.form.get("chat_id")
+        if action == "hide_user" and is_admin and target_chat_id:
+            sb_patch("chats", {"id": f"eq.{target_chat_id}"}, {"hidden_for_user": True})
+            return redirect(url_for("chat_page", chat_id=target_chat_id))
+        if action == "restore_user" and is_admin and target_chat_id:
+            sb_patch("chats", {"id": f"eq.{target_chat_id}"}, {"hidden_for_user": False})
+            return redirect(url_for("chat_page", chat_id=target_chat_id))
 
-    msgs_html = "".join(
-        [
-            f"""
-            <div style="background:#ffffff;color:#090d16;border-radius:12px;padding:10px 12px;margin-bottom:8px;">
-              <div style="font-size:11px;font-weight:800;color:#475569;">
-                {m.get('time')} / {m.get('username')}（{m.get('sender')}）
-              </div>
-              <div style="font-size:14px;font-weight:800;margin-top:3px;white-space:pre-line;">{m.get('text')}</div>
-            </div>
-            """
-            for m in st.get("active_messages") or []
-        ]
-    ) or '<div style="font-size:13px;font-weight:800;opacity:0.75;">現在表示中のチャットはありません。</div>'
+        text = (request.form.get("text") or "").strip()
+        if text:
+            if target_chat_id:
+                cid = target_chat_id
+            elif user:
+                active = next((c for c in all_chats if str(c.get("user_id")) == str(user["id"]) and not c.get("hidden_for_user")), None)
+                if active:
+                    cid = active["id"]
+                else:
+                    created = sb_insert("chats", {"user_id": user["id"], "user_name": user["name"], "product_title": "チャット", "hidden_for_user": False})
+                    cid = created[0]["id"] if created else 1
+            else:
+                cid = 1
 
-    html = f"""
-    <div class="blue-frame" style="margin-bottom:14px;">
-      <div style="font-size:17px;font-weight:900;margin-bottom:10px;">チャット欄</div>
-      <div style="max-height:300px;overflow-y:auto;margin-bottom:12px;">
-        {msgs_html}
-      </div>
-      <form method="post">
-        <textarea name="chat_text" rows="3" class="input-box" placeholder="メッセージを入力してください" required></textarea>
-        <button type="submit" style="width:100%;background:#1d4ed8;color:#fff;border:none;border-radius:12px;padding:11px;font-size:15px;font-weight:900;cursor:pointer;">
-          送信する
-        </button>
-      </form>
-    </div>
-    """
-    return render_shell(user, "チャット欄", html)
+            sender_role = "admin" if is_admin else "user"
+            sb_insert("chat_messages", {"chat_id": cid, "sender": sender_role, "text": text})
+            return redirect(url_for("chat_page", chat_id=cid))
 
+    if is_admin:
+        selected_chat = next((c for c in all_chats if str(c.get("id")) == str(chat_id_param)), all_chats[0] if all_chats else None)
+    else:
+        visible_chats = [c for c in all_chats if (not user or str(c.get("user_id")) == str(user["id"])) and not c.get("hidden_for_user")]
+        selected_chat = next((c for c in visible_chats if str(c.get("id")) == str(chat_id_param)), visible_chats[0] if visible_chats else None)
 
-@app.route("/home", methods=["GET", "POST"])
-def home_page():
-    user = get_current_user()
-    if not user:
-        return redirect(url_for("setup_user"))
-    msg = ""
-    if request.method == "POST":
-        new_name = (request.form.get("username") or "").strip()
-        new_pw = (request.form.get("password") or "").strip()
-        icon_data, err = file_to_data_url(request.files.get("icon_file"))
-        if new_name:
-            user["username"] = new_name
-            session["user"] = new_name
-        if new_pw:
-            session["pw_plain_hint"] = new_pw
-        if err:
-            msg = err
-        elif icon_data:
-            user["icon_url"] = icon_data
-            session["icon_url"] = icon_data
-        save_user_data(user)
-        user = get_current_user()
-        if not msg:
-            msg = "ユーザー情報を更新しました。"
+    partner_name = selected_chat.get("user_name", "チャット") if selected_chat else (user["name"] if user else "チャット")
+    cid_val = selected_chat["id"] if selected_chat else ""
+    chat_msgs = [m for m in all_msgs if str(m.get("chat_id")) == str(cid_val)] if cid_val != "" else []
 
-    ranking = build_cumulative_ranking(user)
-    rank_rows = "".join(
-        [
-            f"<div style='display:flex;justify-content:space-between;align-items:center;padding:7px 10px;background:#ffffff;color:#090d16;border-radius:10px;margin-bottom:6px;font-size:13px;font-weight:900;'>"
-            f"<span>{idx + 1}位 {uname}</span><span>累計 {cum_pt}p</span>"
-            f"</div>"
-            for idx, (uname, cum_pt) in enumerate(ranking)
-        ]
-    ) or '<div style="font-size:13px;font-weight:800;">ランキング集計中です。</div>'
-
-    html = f"""
-    {"<div style='background:#fef08a;color:#090d16;padding:10px;border-radius:10px;font-weight:800;margin-bottom:12px;'>" + msg + "</div>" if msg else ""}
-    <div class="blue-frame" style="margin-bottom:14px;">
-      <div style="text-align:center;margin-bottom:12px;">
-        <div style="width:92px;height:92px;border-radius:999px;background:#cbd5e1;color:#090d16;margin:0 auto 10px;display:flex;align-items:center;justify-content:center;overflow:hidden;font-weight:800;">
-          {f"<img src='{user.get('icon_url')}' style='width:100%;height:100%;object-fit:cover;' />" if user.get("icon_url") else "アイコン"}
+    msgs_html = ""
+    for m in chat_msgs:
+        is_self = (is_admin and m.get("sender") == "admin") or (not is_admin and m.get("sender") == "user")
+        align = "flex-end" if is_self else "flex-start"
+        bg = "#f9a8d4" if is_self else "#4b74ff"
+        msgs_html += f"""
+        <div style="display:flex;justify-content:{align};padding:0 16px 12px;">
+          <div style="background:{bg};color:#050a18;font-weight:800;padding:12px 18px;border-radius:999px;max-width:78%;">{m.get('text','')}</div>
         </div>
-        <div style="font-size:18px;font-weight:900;">{user.get("username")}</div>
-        <div style="font-size:13px;font-weight:800;margin-top:4px;">累計ポイント: {user.get("total_points", 0)}p</div>
-        <div style="font-size:12px;font-weight:800;margin-top:2px;">ログインコード: {user.get("login_code") or "未設定"}</div>
-      </div>
-      <form method="post" enctype="multipart/form-data">
-        <div style="font-size:14px;font-weight:900;margin-bottom:4px;">ユーザー名</div>
-        <input type="text" name="username" class="input-box" value="{user.get("username", "")}" />
-        <div style="font-size:14px;font-weight:900;margin-bottom:4px;">パスワード</div>
-        <input type="text" name="password" class="input-box" value="{session.get("pw_plain_hint", "")}" />
-        <div style="font-size:14px;font-weight:900;margin-bottom:4px;">アイコン画像（スマホ写真・ファイル選択）</div>
-        <input type="file" name="icon_file" accept="image/*" class="input-box" style="padding:8px;" />
-        <button type="submit" style="width:100%;background:#1d4ed8;color:#ffffff;border:none;border-radius:12px;padding:12px;font-size:15px;font-weight:900;cursor:pointer;">
-          変更を保存する
-        </button>
-      </form>
-    </div>
+        """
 
-    <div class="blue-frame">
-      <div style="font-size:17px;font-weight:900;margin-bottom:8px;">累計ポイントランキング</div>
-      {rank_rows}
-    </div>
+    if not msgs_html:
+        msgs_html = """
+        <div style="padding:0 16px 14px;">
+          <span style="display:inline-block;background:#4b74ff;color:#050a18;font-weight:800;padding:12px 18px;border-radius:999px;">相手からのメッセージを表示</span>
+        </div>
+        <div style="display:flex;justify-content:flex-end;padding:0 16px 14px;">
+          <span style="display:inline-block;background:#f9a8d4;color:#050a18;font-weight:800;padding:12px 18px;border-radius:999px;">自分が送ったメッセージを表示</span>
+        </div>
+        """
+
+    admin_controls_html = ""
+    if is_admin and selected_chat:
+        if selected_chat.get("hidden_for_user"):
+            admin_controls_html = f"""
+            <form method="post" style="padding:0 16px 12px;">
+              <input type="hidden" name="chat_id" value="{selected_chat['id']}">
+              <button type="submit" name="action" value="restore_user" class="btn-blue">ユーザー画面に再表示する（記録保持中）</button>
+            </form>
+            """
+        else:
+            admin_controls_html = f"""
+            <form method="post" style="padding:0 16px 12px;">
+              <input type="hidden" name="chat_id" value="{selected_chat['id']}">
+              <button type="submit" name="action" value="hide_user" class="btn-danger">ユーザー画面から消す（管理者記録に残す）</button>
+            </form>
+            """
+
+    body = f"""
+    <div style="color:#050a18;font-size:28px;font-weight:900;padding:0 16px 12px;">（{partner_name}）</div>
+    {admin_controls_html}
+    {msgs_html}
+    <form method="post" style="display:flex;align-items:center;gap:10px;padding:16px 14px 28px;">
+      <input type="hidden" name="chat_id" value="{cid_val}">
+      <span style="font-size:32px;font-weight:700;color:#050a18;">＋</span>
+      <input type="text" name="text" placeholder="テキストを入力" style="flex:1;background:#f9a8d4;border:none;border-radius:999px;padding:12px 18px;font-weight:800;">
+      <button type="submit" style="width:46px;height:46px;border-radius:50%;border:none;background:#f9a8d4;font-size:20px;font-weight:900;cursor:pointer;">↑</button>
+    </form>
     """
-    return render_shell(user, "ホーム", html)
+    return render_shell("チャット", body, user=user, active_nav="", show_pills=not is_admin)
 
 
 @app.route("/notices")
 def notices_page():
     user = get_current_user()
-    anns = get_announcements()
-    cards = "".join(
-        [
-            f"""
-            <div class="blue-frame" style="margin-bottom:14px;">
-              <div style="font-size:18px;font-weight:900;">{a.get("title")}</div>
-              <div style="font-size:12px;font-weight:800;margin:4px 0 8px;">{a.get("date")}</div>
-              <div style="font-size:14px;font-weight:700;white-space:pre-line;">{a.get("body")}</div>
-            </div>
-            """
-            for a in anns
-        ]
-    ) or '<div class="blue-frame" style="text-align:center;font-weight:800;">現在お知らせはありません。</div>'
-    return render_shell(user, "お知らせ", cards)
+    notices = sb_get("announcements")
+    cards = ""
+    for n in reversed(notices):
+        target_users = n.get("target_users") or []
+        if target_users and (not user or str(user["id"]) not in [str(x) for x in target_users]):
+            continue
+        reward_txt = f"\n配布：{n['reward']}" if n.get("reward") else ""
+        img_txt = f'<div style="margin-top:8px;"><img src="{n["image"]}" style="max-width:100%;border-radius:10px;"></div>' if n.get("image") else ""
+        cards += f"""
+        <div class="panel-card">
+          <div style="font-size:18px;font-weight:900;">{n.get('title','お知らせ')}</div>
+          <div style="font-size:12px;font-weight:700;margin-bottom:6px;">{n.get('date_label') or str(n.get('created_at',''))[:10]}</div>
+          <div style="font-size:15px;font-weight:700;">{n.get('body','')}{reward_txt}</div>
+          {img_txt}
+        </div>
+        """
+    if not cards:
+        cards = '<div class="panel-card" style="min-height:150px;"></div><div class="panel-card" style="min-height:150px;"></div><div class="panel-card" style="min-height:150px;"></div>'
+    return render_shell("お知らせ", cards, user=user, active_nav="", show_pills=True)
+
+
+@app.route("/question", methods=["GET", "POST"])
+def question_page():
+    user = get_current_user()
+    sent = False
+    msg = ""
+    if request.method == "POST":
+        private_reply = request.form.get("private_reply", "")
+        q_text = (request.form.get("question_text") or "").strip()
+        if not q_text:
+            msg = "質問内容を入力してください。"
+        else:
+            sb_insert(
+                "questions",
+                {
+                    "user_id": user["id"] if user else None,
+                    "private_reply": private_reply,
+                    "body": q_text,
+                },
+            )
+            send_gmail_notice(
+                "【質問箱】新しい匿名質問が届きました",
+                f"個人宛返信希望：{private_reply or '未選択'}\n内容：\n{q_text}",
+            )
+            sent = True
+
+    if sent:
+        body = """
+        <div class="hero-white-text" style="font-size:28px;margin-bottom:14px;">送信完了！</div>
+        <div class="panel-card" style="text-align:center;">
+          <div style="font-size:24px;font-weight:900;line-height:1.5;margin-bottom:18px;">
+            質問\nありがとうございます！\nこれからも汀を\nよろしくお願いします！
+          </div>
+          <div style="background:#cbd5e1;height:210px;display:flex;align-items:center;justify-content:center;font-weight:800;color:#0f172a;">画像</div>
+        </div>
+        """
+        return render_shell("質問箱", body, user=user, active_nav="", show_pills=True)
+
+    body = """
+    <div class="hero-white-text">
+      <div style="font-size:26px;margin-bottom:6px;">汀の質問箱へようこそ</div>
+      <div style="font-size:17px;line-height:1.5;margin-bottom:14px;">こちらは匿名での質問箱です！\n気軽に聞きたいことをかいてね\nお返事は動画や、配信で公開するよ</div>
+    </div>
+    <div class="panel-card">
+      <form method="post">
+        <label class="field-label" for="private_reply">返信を個人宛に希望しますか？</label>
+        <select id="private_reply" name="private_reply">
+          <option value="">プルダウンメニュー</option>
+          <option value="希望する">希望する</option>
+          <option value="希望しない（配信・動画で公開OK）">希望しない（配信・動画で公開OK）</option>
+        </select>
+
+        <label class="field-label" for="question_text">質問内容</label>
+        <textarea id="question_text" name="question_text" placeholder="文字数制限なし"></textarea>
+
+        <div class="field-sub" style="text-align:center;margin-top:12px;">汀が迷惑メッセージと判断した場合は返信いたしかねますので\nご了承ください</div>
+        <button type="submit" class="btn-primary" style="width:170px;margin:14px auto 0;">送信</button>
+      </form>
+    </div>
+    """
+    return render_shell("質問箱", body, user=user, active_nav="", show_pills=True, msg=msg)
+
+
+@app.route("/inquiry", methods=["GET", "POST"])
+def inquiry_page():
+    user = get_current_user()
+    sent = False
+    msg = ""
+    if request.method == "POST":
+        uname = (request.form.get("username") or (user["name"] if user else "")).strip()
+        content = (request.form.get("content") or "").strip()
+        if not content:
+            msg = "お問い合わせ内容を入力してください。"
+        else:
+            sb_insert("inquiries", {"username": uname or "匿名", "content": content})
+            send_gmail_notice(
+                f"【お問い合わせ】{uname or '匿名'}さんより",
+                f"ユーザー名：{uname or '匿名'}\n内容：\n{content}",
+            )
+            sent = True
+
+    if sent:
+        body = """
+        <div class="hero-white-text" style="font-size:28px;margin-bottom:14px;">お問い合わせ完了！</div>
+        <div class="panel-card" style="text-align:center;">
+          <div style="font-size:24px;font-weight:900;line-height:1.5;margin-bottom:18px;">
+            お問い合わせ\nありがとうございます！\n返信をお待ちください...\n<span style="font-size:18px;">返信はお知らせに届きます</span>
+          </div>
+          <div style="background:#cbd5e1;height:210px;display:flex;align-items:center;justify-content:center;font-weight:800;color:#0f172a;">画像</div>
+        </div>
+        """
+        return render_shell("お問い合わせ", body, user=user, active_nav="", show_pills=True)
+
+    body = f"""
+    <div class="hero-white-text">
+      <div style="font-size:26px;margin-bottom:6px;">汀へのお問い合わせはこちら</div>
+      <div style="font-size:16px;line-height:1.45;margin-bottom:14px;">3日以内に返信をこころがけておりますが\n返信がない場合お手数ですが\n再度お送りするか\n直接汀までおねがいします。</div>
+    </div>
+    <div class="panel-card">
+      <form method="post">
+        <label class="field-label" for="username">ユーザー名</label>
+        <input id="username" name="username" type="text" value="{user['name'] if user else ''}" placeholder="ユーザー名を入力してください。">
+
+        <label class="field-label" for="content">お問い合わせ内容</label>
+        <textarea id="content" name="content" placeholder="文字数制限なし"></textarea>
+
+        <div class="field-sub" style="text-align:center;margin-top:12px;">汀が迷惑メッセージと判断した場合は返信いたしかねますので\nご了承ください</div>
+        <div class="field-sub" style="text-align:center;font-size:15px;">返信はお知らせに届きます</div>
+        <button type="submit" class="btn-primary" style="width:170px;margin:12px auto 0;">送信</button>
+      </form>
+    </div>
+    """
+    return render_shell("お問い合わせ", body, user=user, active_nav="", show_pills=True, msg=msg)
 
 
 @app.route("/admin/login", methods=["GET", "POST"])
 def admin_login():
     msg = ""
     if request.method == "POST":
-        if (request.form.get("password") or "") == ADMIN_PASS:
+        pw = request.form.get("password", "")
+        if pw == ADMIN_PASS:
             session["is_admin"] = True
-            return redirect(url_for("admin_dashboard"))
-        msg = "管理者パスワードが違います。"
-    html = f"""
-    {"<div style='background:#fef08a;color:#090d16;padding:10px;border-radius:10px;font-weight:800;margin-bottom:12px;'>" + msg + "</div>" if msg else ""}
-    <form method="post" class="blue-frame">
-      <div style="font-size:18px;font-weight:900;margin-bottom:8px;">管理者パスワード</div>
-      <input type="password" name="password" class="input-box" required />
-      <button type="submit" style="width:100%;background:#1d4ed8;color:#ffffff;border:none;border-radius:12px;padding:12px;font-size:16px;font-weight:900;cursor:pointer;">
-        ログイン
-      </button>
-    </form>
+            return redirect(url_for("admin_page"))
+        msg = "パスワードが正しくありません。"
+    body = """
+    <div class="panel-card">
+      <div class="panel-title">管理者ログイン</div>
+      <form method="post">
+        <label class="field-label" for="password">管理者パスワード</label>
+        <input id="password" name="password" type="password" placeholder="パスワードを入力">
+        <button type="submit" class="btn-primary">ログイン</button>
+      </form>
+    </div>
     """
-    return render_shell(None, "管理者ログイン", html, is_admin_screen=True)
+    return render_shell("管理者画面", body, user=None, active_nav="", show_pills=False, msg=msg)
 
 
 @app.route("/admin", methods=["GET", "POST"])
 @admin_required
-def admin_dashboard():
+def admin_page():
     msg = ""
-    synced = get_synced_yoyo_state()
-    pickups = get_pickups()
-    ticket_items = get_ticket_items()
-    chat_st = get_chat_state()
-    anns = get_announcements()
-    ev_cfg = get_event_button_config()
+    users = sb_get("users")
+    items = sb_get("gacha_items")
+    products = sb_get("ticket_products")
+    chats = sb_get("chats")
+    pickups = get_pickups_config()
+    event_cfg = json.loads(get_setting("event_button", '{"label":"","url":"","start_at":"","end_at":""}') or "{}")
 
     if request.method == "POST":
-        action = request.form.get("action", "")
+        section = request.form.get("section", "")
 
-        if action == "generate_code":
-            chosen = (request.form.get("listener_name") or request.form.get("custom_listener") or "").strip()
-            regen = request.form.get("regen_flag") == "1"
-            rec = issue_or_update_code_for_listener(chosen, force_new=regen)
-            if rec:
-                msg = f"「{rec['listener_name']}」のコード {rec['code']}（{rec['points']}pt）を登録しました。"
-            else:
-                msg = "リスナー名を指定してください。"
+        if section == "login_code":
+            listener_name = (request.form.get("listener_name") or "").strip()
+            regen = request.form.get("regen") == "1"
+            if listener_name:
+                found = next((u for u in users if (u.get("name") or "").strip() == listener_name), None)
+                code = f"YOYO-{random.randint(1000, 9999)}"
+                if found:
+                    new_code = code if regen or not found.get("pin") else str(found.get("pin"))
+                    sb_patch("users", {"id": f"eq.{found['id']}"}, {"pin": new_code, "token": new_code})
+                    msg = f"{listener_name} さんのログインコード：{new_code}"
+                else:
+                    sb_insert(
+                        "users",
+                        {
+                            "name": listener_name,
+                            "pin": code,
+                            "token": code,
+                            "points": 1000,
+                        },
+                    )
+                    msg = f"{listener_name} さんを登録し、ログインコード {code} を発行しました。"
+                users = sb_get("users")
 
-        elif action == "save_pickup_slot":
-            slot_idx = max(0, min(2, int(request.form.get("slot", 1) or 1) - 1))
-            pickups[slot_idx]["title"] = (request.form.get("title") or f"ピックアップ{slot_idx+1}").strip()
-            pickups[slot_idx]["period"] = (request.form.get("period") or "").strip()
-            img_data, err = file_to_data_url(request.files.get("pickup_image"))
-            if err:
-                msg = err
-            elif img_data:
-                pickups[slot_idx]["image_data"] = img_data
-            save_pickups(pickups)
-            if not msg:
-                msg = f"{pickups[slot_idx]['title']} の設定を保存しました。"
+        elif section == "pickup_save":
+            p_slot = request.form.get("pickup_slot", "1")
+            if p_slot not in ("1", "2", "3"):
+                p_slot = "1"
+            pickups[p_slot] = {
+                "title": (request.form.get("pickup_title") or f"Pick UP {p_slot}").strip(),
+                "period": (request.form.get("pickup_period") or "").strip(),
+                "image": (request.form.get("pickup_image") or pickups.get(p_slot, {}).get("image", "")).strip(),
+            }
+            set_setting("pickups_config", json.dumps(pickups, ensure_ascii=False))
+            for it in items:
+                if str(it.get("pickup", "1")) == p_slot:
+                    w_val = request.form.get(f"weight_{it['id']}")
+                    if w_val is not None and str(w_val).isdigit():
+                        sb_patch("gacha_items", {"id": f"eq.{it['id']}"}, {"weight": max(1, int(w_val))})
+            items = sb_get("gacha_items")
+            msg = f"Pick UP {p_slot} の設定を保存・反映しました。"
 
-        elif action == "add_prize":
-            slot_idx = max(0, min(2, int(request.form.get("slot", 1) or 1) - 1))
-            pname = (request.form.get("prize_name") or "").strip()
+        elif section == "item_add":
+            p_slot = int(request.form.get("pickup_slot", "1"))
+            item_name = (request.form.get("item_name") or "").strip()
             rarity = (request.form.get("rarity") or "R").strip()
-            tier = (request.form.get("tier") or "normal").strip()
             weight = max(1, int(request.form.get("weight") or 10))
-            if pname:
-                pickups[slot_idx]["prizes"].append(
+            tier = "hit" if rarity.upper() in ("SSR", "UR", "当たり") else ("normal" if rarity.upper() in ("SR", "通常") else "miss")
+            if item_name:
+                sb_insert(
+                    "gacha_items",
                     {
-                        "id": f"p{slot_idx+1}-{random.randint(10000, 99999)}",
-                        "name": pname,
+                        "pickup": p_slot,
+                        "name": item_name,
                         "rarity": rarity,
                         "tier": tier,
                         "weight": weight,
-                    }
+                        "description": rarity,
+                        "exchange_cost": 1,
+                    },
                 )
-                save_pickups(pickups)
-                msg = f"{pickups[slot_idx]['title']} に景品「{pname}」を追加しました。"
+                items = sb_get("gacha_items")
+                msg = f"景品「{item_name}」を追加しました。"
 
-        elif action == "delete_prize":
-            slot_idx = max(0, min(2, int(request.form.get("slot", 1) or 1) - 1))
-            pid = (request.form.get("prize_id") or "").strip()
-            pickups[slot_idx]["prizes"] = [p for p in pickups[slot_idx]["prizes"] if p.get("id") != pid]
-            save_pickups(pickups)
-            msg = "景品を削除しました。"
+        elif section == "item_delete":
+            del_id = request.form.get("item_id")
+            if del_id:
+                sb_delete("gacha_items", {"id": f"eq.{del_id}"})
+                items = sb_get("gacha_items")
+                msg = "景品を削除しました。"
 
-        elif action == "add_ticket_item":
-            t_title = (request.form.get("t_title") or "").strip()
-            t_desc = (request.form.get("t_desc") or "").strip()
-            t_cost = max(1, int(request.form.get("t_cost") or 1))
-            t_need_chat = request.form.get("t_need_chat") == "1"
-            t_img, err = file_to_data_url(request.files.get("t_image"))
-            if err:
-                msg = err
-            elif t_title:
-                ticket_items.append(
+        elif section == "ticket_product_add":
+            title_p = (request.form.get("prod_title") or "").strip()
+            desc_p = (request.form.get("prod_desc") or "").strip()
+            cost_p = max(1, int(request.form.get("prod_cost") or 1))
+            img_p = (request.form.get("prod_image") or "").strip()
+            req_chat = request.form.get("requires_chat") == "1"
+            if title_p:
+                sb_insert(
+                    "ticket_products",
                     {
-                        "id": f"t-{random.randint(10000, 99999)}",
-                        "title": t_title,
-                        "desc": t_desc,
-                        "cost": t_cost,
-                        "need_chat": t_need_chat,
-                        "image_data": t_img or "",
-                    }
+                        "title": title_p,
+                        "description": desc_p,
+                        "cost": cost_p,
+                        "image": img_p,
+                        "requires_chat": req_chat,
+                    },
                 )
-                save_ticket_items(ticket_items)
-                msg = f"チケット交換商品「{t_title}」を追加しました。"
+                products = sb_get("ticket_products")
+                msg = f"交換商品「{title_p}」を登録しました。"
 
-        elif action == "delete_ticket_item":
-            tid = (request.form.get("ticket_item_id") or "").strip()
-            ticket_items = [x for x in ticket_items if str(x.get("id")) != tid]
-            save_ticket_items(ticket_items)
-            msg = "チケット交換商品を削除しました。"
-
-        elif action == "admin_reply_chat":
-            reply_txt = (request.form.get("admin_chat_text") or "").strip()
-            if reply_txt:
-                append_chat_message("管理者", "admin", reply_txt, system_auto=False)
-                chat_st = get_chat_state()
-                msg = "チャットメッセージを送信しました。"
-
-        elif action == "hide_user_chat_keep_record":
-            """ユーザー画面からは消去するが、管理側の記録には残す"""
-            moved = list(chat_st.get("active_messages") or [])
-            if moved:
-                chat_st["archived_records"].extend(moved)
-                chat_st["active_messages"] = []
-                save_chat_state(chat_st)
-                msg = "ユーザー画面のチャットを消去しました（管理側の記録には保存されています）。"
-
-        elif action == "add_announcement":
-            title = (request.form.get("ann_title") or "").strip()
-            body = (request.form.get("ann_body") or "").strip()
-            date_str = (request.form.get("ann_date") or datetime.now().strftime("%Y年%m月%d日")).strip()
-            if title and body:
-                new_id = max([int(a.get("id") or 0) for a in anns] + [0]) + 1
-                anns.insert(0, {"id": new_id, "title": title, "date": date_str, "body": body})
-                save_announcements(anns)
+        elif section == "notice_add":
+            n_title = (request.form.get("notice_title") or "").strip()
+            n_date = (request.form.get("notice_date") or "").strip()
+            n_body = (request.form.get("notice_body") or "").strip()
+            n_img = (request.form.get("notice_image") or "").strip()
+            n_users = request.form.getlist("target_users")
+            n_reward = (request.form.get("reward_text") or "").strip()
+            if n_title or n_body:
+                sb_insert(
+                    "announcements",
+                    {
+                        "title": n_title or "お知らせ",
+                        "date_label": n_date,
+                        "body": n_body,
+                        "image": n_img,
+                        "target_users": n_users,
+                        "reward": n_reward,
+                    },
+                )
                 msg = "お知らせを追加しました。"
 
-        elif action == "delete_announcement":
-            aid = int(request.form.get("ann_id") or 0)
-            anns = [a for a in anns if int(a.get("id") or 0) != aid]
-            save_announcements(anns)
-            msg = "お知らせを削除しました。"
-
-        elif action == "save_event_button":
-            ev_cfg = {
-                "enabled": request.form.get("ev_enabled") == "1",
-                "label": (request.form.get("ev_label") or "イベントへ").strip(),
-                "url": (request.form.get("ev_url") or "").strip(),
-                "start_at": (request.form.get("ev_start") or "").strip(),
-                "end_at": (request.form.get("ev_end") or "").strip(),
+        elif section == "event_button_save":
+            event_cfg = {
+                "label": (request.form.get("event_label") or "").strip(),
+                "url": (request.form.get("event_url") or "").strip(),
+                "start_at": (request.form.get("event_start") or "").strip(),
+                "end_at": (request.form.get("event_end") or "").strip(),
             }
-            save_event_button_config(ev_cfg)
-            msg = "イベントボタン設定を保存しました。"
+            set_setting("event_button", json.dumps(event_cfg, ensure_ascii=False))
+            msg = "期間限定イベントボタンの設定を反映しました。"
 
-    synced_pts = synced.get("user_points") or {}
-    listeners = sorted(set(list(synced.get("known_users") or []) + list(synced_pts.keys())))
-    listener_opts = "".join([f"<option value='{n}'>{n}（{synced_pts.get(n, 0)}pt）</option>" for n in listeners])
-
-    issued_codes = get_issued_codes()
-    codes_list_html = "".join(
+    listener_opts = "".join([f'<option value="{u.get("name","")}">{u.get("name","")}</option>' for u in users])
+    code_list_html = "".join(
         [
-            f"<div style='font-size:12px;font-weight:800;padding:6px 0;border-bottom:1px solid rgba(0,0,0,0.1);'>"
-            f"<b>{info.get('code')}</b> → ユーザー: <b>{info.get('listener_name')}</b>（同期pt: {synced_pts.get(info.get('listener_name'), info.get('points', 0))}pt）"
-            f"</div>"
-            for _, info in issued_codes.items()
+            f'<div class="list-item-box"><strong>{u.get("name","")}</strong> / コード: <code>{u.get("pin","")}</code> / 所持: {u.get("points",0)}p</div>'
+            for u in users
         ]
-    ) or "<div style='font-size:12px;opacity:0.75;'>まだログインコードはありません。</div>"
+    ) or '<div class="list-item-box">紐づけユーザーはまだありません。</div>'
 
-    pickup_sections = ""
-    for pk in pickups:
-        prizes_rows = "".join(
-            [
-                f"<div style='padding:8px 0;border-bottom:1px solid rgba(0,0,0,0.12);'>"
-                f"<div style='font-size:13px;font-weight:800;margin-bottom:6px;'>"
-                f"[{p.get('rarity')}] {p.get('name')}（確率重み: {p.get('weight')} / {p.get('tier')}）"
-                f"</div>"
-                f"<form method='post' style='margin:0;'>"
-                f"<input type='hidden' name='action' value='delete_prize' />"
-                f"<input type='hidden' name='slot' value='{pk['slot']}' />"
-                f"<input type='hidden' name='prize_id' value='{p.get('id')}' />"
-                f"<button type='submit' style='background:#ef4444;color:#fff;border:none;border-radius:8px;padding:8px 16px;min-height:36px;font-size:13px;font-weight:900;cursor:pointer;'>この景品を削除</button>"
-                f"</form></div>"
-                for p in pk["prizes"]
-            ]
-        )
-
-        pickup_sections += f"""
-        <div class="blue-frame" style="margin-bottom:14px;">
-          <div style="font-size:17px;font-weight:900;margin-bottom:8px;">{pk['title']} 設定</div>
-          <form method="post" enctype="multipart/form-data" style="margin-bottom:10px;">
-            <input type="hidden" name="action" value="save_pickup_slot" />
-            <input type="hidden" name="slot" value="{pk['slot']}" />
-            <div style="font-size:12px;font-weight:800;">枠名</div>
-            <input type="text" name="title" class="input-box" value="{pk['title']}" />
-            <div style="font-size:12px;font-weight:800;">開催期間</div>
-            <input type="text" name="period" class="input-box" value="{pk['period']}" />
-            <div style="font-size:12px;font-weight:800;">ピックアップ画像（ファイル選択）</div>
-            <input type="file" name="pickup_image" accept="image/*" class="input-box" style="padding:8px;" />
-            <button type="submit" style="width:100%;background:#1d4ed8;color:#fff;border:none;border-radius:10px;padding:9px;font-weight:900;cursor:pointer;">
-              {pk['title']} の画像・期間を保存
-            </button>
-          </form>
-
-          <div style="font-size:13px;font-weight:900;margin-top:10px;">景品一覧（追加・削除）</div>
-          {prizes_rows}
-          <form method="post" style="margin-top:10px;display:grid;gap:6px;">
-            <input type="hidden" name="action" value="add_prize" />
-            <input type="hidden" name="slot" value="{pk['slot']}" />
-            <input type="text" name="prize_name" class="input-box" style="margin-bottom:2px;" placeholder="景品名" required />
-            <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;">
-              <input type="text" name="rarity" class="input-box" style="margin-bottom:2px;" placeholder="レア度" value="R" />
-              <input type="number" name="weight" class="input-box" style="margin-bottom:2px;" placeholder="確率重み" value="20" min="1" />
-              <select name="tier" class="input-box" style="margin-bottom:2px;">
-                <option value="normal">通常</option>
-                <option value="hit">当たり</option>
-                <option value="miss">チケット枠</option>
-              </select>
-            </div>
-            <button type="submit" style="background:#0f766e;color:#fff;border:none;border-radius:10px;padding:9px;font-weight:900;cursor:pointer;">
-              景品を追加
-            </button>
-          </form>
-        </div>
-        """
-
-    ticket_list_html = "".join(
+    active_slot = request.form.get("pickup_slot") or request.args.get("pickup_slot") or "1"
+    if active_slot not in ("1", "2", "3"):
+        active_slot = "1"
+    slot_cfg = pickups.get(active_slot, {})
+    slot_items = [it for it in items if str(it.get("pickup", "1")) == active_slot]
+    slot_items_html = "".join(
         [
-            f"<div style='padding:8px 0;border-bottom:1px solid rgba(0,0,0,0.12);'>"
-            f"<div style='font-size:13px;font-weight:800;margin-bottom:6px;'>"
-            f"<b>{it.get('title')}</b>（{it.get('cost')}枚 / {'チャット必須' if it.get('need_chat') else 'チャット不要'}）"
-            f"</div>"
-            f"<form method='post' style='margin:0;'>"
-            f"<input type='hidden' name='action' value='delete_ticket_item' />"
-            f"<input type='hidden' name='ticket_item_id' value='{it.get('id')}' />"
-            f"<button type='submit' style='background:#ef4444;color:#fff;border:none;border-radius:8px;padding:8px 16px;min-height:36px;font-size:13px;font-weight:900;cursor:pointer;'>この商品を削除</button>"
-            f"</form></div>"
-            for it in ticket_items
+            f"""
+            <div class="list-item-box" style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <div><strong>{it.get('name','')}</strong> ({it.get('rarity','R')})</div>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <input type="number" name="weight_{it['id']}" value="{it.get('weight',10)}" style="width:78px;padding:6px 8px;">
+                <span>%</span>
+              </div>
+            </div>
+            """
+            for it in slot_items
+        ]
+    ) or '<div class="list-item-box">この枠の景品はまだありません。</div>'
+
+    prod_list_html = "".join(
+        [
+            f'<div class="list-item-box"><strong>{p.get("title","")}</strong>（{p.get("cost",1)}枚 / チャット:{"あり" if p.get("requires_chat") else "なし"}）</div>'
+            for p in products
+        ]
+    ) or '<div class="list-item-box">登録済み商品はありません。</div>'
+
+    user_checks_html = "".join(
+        [
+            f'<label style="display:inline-block;margin-right:10px;font-weight:700;"><input type="checkbox" name="target_users" value="{u.get("id")}"> {u.get("name","")}</label>'
+            for u in users
         ]
     )
 
-    active_chat_html = "".join(
+    chat_links_html = "".join(
         [
-            f"<div style='background:#ffffff;border-radius:8px;padding:8px;margin-bottom:6px;font-size:12px;font-weight:800;'>"
-            f"[{m.get('time')}] {m.get('username')}（{m.get('sender')}）: {m.get('text')}"
-            f"</div>"
-            for m in chat_st.get("active_messages") or []
+            f'<div class="list-item-box" style="display:flex;justify-content:space-between;align-items:center;"><span>{c.get("user_name","ユーザー")}（{c.get("product_title","")}）{" [ユーザー非表示中]" if c.get("hidden_for_user") else ""}</span><a href="{url_for("chat_page", chat_id=c.get("id"))}">開く</a></div>'
+            for c in chats
         ]
-    ) or '<div style="font-size:12px;opacity:0.75;">現在表示中のチャットはありません。</div>'
+    ) or '<div class="list-item-box">開いているチャットはありません。</div>'
 
-    archived_chat_html = "".join(
-        [
-            f"<div style='background:rgba(255,255,255,0.75);border-radius:8px;padding:7px;margin-bottom:5px;font-size:11px;font-weight:800;'>"
-            f"[記録] [{m.get('time')}] {m.get('username')}（{m.get('sender')}）: {m.get('text')}"
-            f"</div>"
-            for m in chat_st.get("archived_records") or []
-        ]
-    ) or '<div style="font-size:12px;opacity:0.75;">保存済みのチャット記録はありません。</div>'
-
-    ann_list_html = "".join(
-        [
-            f"<div style='padding:10px 0;border-bottom:1px solid rgba(0,0,0,0.12);'>"
-            f"<div style='font-size:13px;font-weight:800;margin-bottom:8px;'>"
-            f"<b>{a.get('title')}</b>（{a.get('date')}）"
-            f"</div>"
-            f"<form method='post' style='margin:0;'>"
-            f"<input type='hidden' name='action' value='delete_announcement' />"
-            f"<input type='hidden' name='ann_id' value='{a.get('id')}' />"
-            f"<button type='submit' style='background:#ef4444;color:#fff;border:none;border-radius:8px;padding:10px 18px;min-height:40px;font-size:13px;font-weight:900;cursor:pointer;'>このお知らせを削除</button>"
-            f"</form></div>"
-            for a in anns
-        ]
-    ) or "<div style='font-size:12px;opacity:0.75;padding:8px 0;'>登録済みのお知らせはありません。</div>"
-
-    html = f"""
-    {"<div style='background:#fef08a;color:#090d16;padding:10px;border-radius:10px;font-weight:800;margin-bottom:12px;'>" + msg + "</div>" if msg else ""}
-
-    <form method="post" class="blue-frame" style="margin-bottom:14px;">
-      <input type="hidden" name="action" value="generate_code" />
-      <div style="font-size:17px;font-weight:900;margin-bottom:6px;">ログインコード生成＆紐づけ一覧</div>
-      <select name="listener_name" class="input-box">
-        <option value="">-- 同期リスナーを選択 --</option>
-        {listener_opts}
-      </select>
-      <input type="text" name="custom_listener" class="input-box" placeholder="またはリスナー名を入力" />
-      <label style="display:flex;align-items:center;gap:6px;font-size:12px;font-weight:800;margin-bottom:8px;">
-        <input type="checkbox" name="regen_flag" value="1" /> 既存コードを再生成する
-      </label>
-      <button type="submit" style="width:100%;background:#1d4ed8;color:#fff;border:none;border-radius:10px;padding:10px;font-weight:900;cursor:pointer;">
-        ログインコードを生成
-      </button>
-      <div style="margin-top:10px;padding-top:8px;border-top:1px solid rgba(0,0,0,0.12);">
-        {codes_list_html}
-      </div>
-    </form>
-
-    {pickup_sections}
-
-    <div class="blue-frame" style="margin-bottom:14px;">
-      <form method="post" enctype="multipart/form-data">
-        <input type="hidden" name="action" value="add_ticket_item" />
-        <div style="font-size:17px;font-weight:900;margin-bottom:6px;">チケット交換所 商品登録</div>
-        <div style="font-size:12px;font-weight:800;">商品画像（ファイル選択）</div>
-        <input type="file" name="t_image" accept="image/*" class="input-box" style="padding:8px;" />
-        <input type="text" name="t_title" class="input-box" placeholder="商品名" required />
-        <textarea name="t_desc" rows="2" class="input-box" placeholder="商品説明"></textarea>
-        <input type="number" name="t_cost" class="input-box" value="3" min="1" placeholder="必要チケット数" required />
-        <label style="display:flex;align-items:center;gap:6px;font-size:13px;font-weight:900;margin-bottom:10px;">
-          <input type="checkbox" name="t_need_chat" value="1" /> チャットが必要（交換時に自動チャット開始）
-        </label>
-        <button type="submit" style="width:100%;background:#1d4ed8;color:#fff;border:none;border-radius:10px;padding:10px;font-weight:900;cursor:pointer;">
-          商品を登録する
-        </button>
-      </form>
-      <div style="margin-top:14px;padding-top:10px;border-top:1px solid rgba(0,0,0,0.12);">
-        <div style="font-size:14px;font-weight:900;margin-bottom:6px;">登録済み交換商品</div>
-        {ticket_list_html}
-      </div>
-    </div>
-
-    <div class="blue-frame" style="margin-bottom:14px;">
-      <div style="font-size:17px;font-weight:900;margin-bottom:6px;">チャット管理・記録</div>
-      <div style="font-size:13px;font-weight:900;margin-bottom:6px;">現在のチャット</div>
-      {active_chat_html}
-      <form method="post" style="margin-top:8px;margin-bottom:10px;">
-        <input type="hidden" name="action" value="admin_reply_chat" />
-        <input type="text" name="admin_chat_text" class="input-box" placeholder="管理者から返信メッセージを入力" />
-        <button type="submit" style="width:100%;background:#1d4ed8;color:#fff;border:none;border-radius:10px;padding:9px;font-weight:900;cursor:pointer;">
-          チャット送信
-        </button>
-      </form>
-      <form method="post" style="margin-bottom:14px;">
-        <input type="hidden" name="action" value="hide_user_chat_keep_record" />
-        <button type="submit" style="width:100%;background:#ef4444;color:#fff;border:none;border-radius:10px;padding:9px;min-height:40px;font-weight:900;cursor:pointer;">
-          ユーザー画面からチャットを消す（記録は残す）
-        </button>
-      </form>
-      <div style="font-size:13px;font-weight:900;margin-bottom:6px;padding-top:10px;border-top:1px solid rgba(0,0,0,0.12);">保存済みチャット記録</div>
-      {archived_chat_html}
-    </div>
-
-    <div class="blue-frame" style="margin-bottom:14px;">
+    body = f"""
+    <div class="panel-card">
+      <div class="panel-title">ログインコード生成\n&\n紐づけ一覧</div>
       <form method="post">
-        <input type="hidden" name="action" value="add_announcement" />
-        <div style="font-size:17px;font-weight:900;margin-bottom:6px;">お知らせの追加</div>
-        <input type="text" name="ann_title" class="input-box" placeholder="お知らせタイトル" required />
-        <input type="text" name="ann_date" class="input-box" placeholder="日付" value="{datetime.now().strftime('%Y年%m月%d日')}" />
-        <textarea name="ann_body" rows="3" class="input-box" placeholder="お知らせ本文" required></textarea>
-        <button type="submit" style="width:100%;background:#1d4ed8;color:#fff;border:none;border-radius:10px;padding:10px;font-weight:900;cursor:pointer;">
-          お知らせを追加
-        </button>
+        <input type="hidden" name="section" value="login_code">
+        <select name="listener_select" onchange="document.getElementById('listener_name').value=this.value;">
+          <option value="">同期リスナーを選択</option>
+          {listener_opts}
+        </select>
+        <div style="margin-top:10px;">
+          <input id="listener_name" name="listener_name" type="text" placeholder="またはリスナー名を入力">
+        </div>
+        <label style="display:flex;align-items:center;gap:8px;margin-top:10px;font-weight:800;">
+          <input type="checkbox" name="regen" value="1"> 既存コードを再生成する
+        </label>
+        <button type="submit" class="btn-blue">ログインコードを生成</button>
       </form>
-      <div style="margin-top:16px;padding-top:12px;border-top:2px solid rgba(0,0,0,0.12);">
-        <div style="font-size:14px;font-weight:900;margin-bottom:6px;">登録済みお知らせ一覧（削除）</div>
-        {ann_list_html}
+      <div style="margin-top:12px;">
+        <div class="field-sub">ログインコード生成済みユーザー一覧</div>
+        {code_list_html}
       </div>
     </div>
 
-    <form method="post" class="blue-frame">
-      <input type="hidden" name="action" value="save_event_button" />
-      <div style="font-size:17px;font-weight:900;margin-bottom:6px;">期間限定イベントボタン設定</div>
-      <label style="display:flex;align-items:center;gap:6px;font-size:13px;font-weight:800;margin-bottom:8px;">
-        <input type="checkbox" name="ev_enabled" value="1" {"checked" if ev_cfg.get("enabled") else ""} /> イベントボタンを有効にする
-      </label>
-      <div style="font-size:12px;font-weight:800;">ボタン表示名</div>
-      <input type="text" name="ev_label" class="input-box" value="{ev_cfg.get('label', '')}" />
-      <div style="font-size:12px;font-weight:800;">飛び先URL</div>
-      <input type="url" name="ev_url" class="input-box" value="{ev_cfg.get('url', '')}" placeholder="https://..." />
-      <div style="font-size:12px;font-weight:800;">表示開始日時（任意: YYYY-MM-DDTHH:MM）</div>
-      <input type="text" name="ev_start" class="input-box" value="{ev_cfg.get('start_at', '')}" placeholder="2026-12-20T00:00" />
-      <div style="font-size:12px;font-weight:800;">表示終了日時（任意: YYYY-MM-DDTHH:MM）</div>
-      <input type="text" name="ev_end" class="input-box" value="{ev_cfg.get('end_at', '')}" placeholder="2026-12-25T23:59" />
-      <button type="submit" style="width:100%;background:#1d4ed8;color:#fff;border:none;border-radius:10px;padding:10px;font-weight:900;cursor:pointer;">
-        イベントボタン設定を保存
-      </button>
-    </form>
+    <div class="panel-card">
+      <div class="panel-title">ピックアップガチャ設定</div>
+      <form method="post">
+        <input type="hidden" name="section" value="pickup_save">
+        <label class="field-label">対象ピックアップ枠</label>
+        <select name="pickup_slot" onchange="this.form.submit();">
+          <option value="1" {"selected" if active_slot=="1" else ""}>Pick UP 1</option>
+          <option value="2" {"selected" if active_slot=="2" else ""}>Pick UP 2</option>
+          <option value="3" {"selected" if active_slot=="3" else ""}>Pick UP 3</option>
+        </select>
+        <div style="margin-top:10px;"><input type="text" name="pickup_title" value="{slot_cfg.get('title','')}" placeholder="枠名"></div>
+        <div style="margin-top:10px;"><input type="text" name="pickup_period" value="{slot_cfg.get('period','')}" placeholder="開催期間"></div>
+        <div style="margin-top:10px;"><input type="text" name="pickup_image" value="{slot_cfg.get('image','')}" placeholder="ピックアップ画像URL"></div>
+        <div class="panel-title" style="font-size:20px;">景品一覧</div>
+        {slot_items_html}
+        <button type="submit" class="btn-blue">保存・反映</button>
+      </form>
+
+      <form method="post" style="margin-top:18px;border-top:2px solid #93c5fd;padding-top:12px;">
+        <input type="hidden" name="section" value="item_add">
+        <input type="hidden" name="pickup_slot" value="{active_slot}">
+        <div class="panel-title" style="font-size:20px;">景品追加</div>
+        <input type="text" name="item_name" placeholder="景品名">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px;">
+          <input type="text" name="rarity" placeholder="レアリティ（例:SSR）">
+          <input type="number" name="weight" value="10" placeholder="排出確率">
+        </div>
+        <button type="submit" class="btn-blue">景品を追加</button>
+      </form>
+    </div>
+
+    <div class="panel-card">
+      <div class="panel-title">チケット交換所\n商品登録</div>
+      <form method="post">
+        <input type="hidden" name="section" value="ticket_product_add">
+        <input type="text" name="prod_image" placeholder="画像URL（任意）">
+        <div style="margin-top:10px;"><input type="text" name="prod_title" placeholder="商品名"></div>
+        <div style="margin-top:10px;"><input type="text" name="prod_desc" placeholder="商品説明"></div>
+        <div style="margin-top:10px;"><input type="number" name="prod_cost" value="1" placeholder="必要チケット数"></div>
+        <label style="display:flex;align-items:center;gap:8px;margin-top:10px;font-weight:800;">
+          <input type="checkbox" name="requires_chat" value="1"> チャットが必要（景品交換時にチャット開始）
+        </label>
+        <button type="submit" class="btn-blue">保存・反映</button>
+      </form>
+      <div style="margin-top:14px;">
+        <div class="panel-title" style="font-size:20px;">登録済み商品一覧</div>
+        {prod_list_html}
+      </div>
+    </div>
+
+    <div class="panel-card">
+      <div class="panel-title">お知らせの追加</div>
+      <form method="post">
+        <input type="hidden" name="section" value="notice_add">
+        <input type="text" name="notice_title" placeholder="お知らせタイトル">
+        <div style="margin-top:10px;"><input type="text" name="notice_date" placeholder="日付（例:2026-12-17）"></div>
+        <div style="margin-top:10px;"><input type="text" name="notice_body" placeholder="お知らせ本文"></div>
+        <div style="margin-top:10px;"><input type="text" name="notice_image" placeholder="画像URL（任意）"></div>
+        <button type="submit" class="btn-blue">お知らせの追加（全体へ）</button>
+        <div style="margin-top:14px;">
+          <div class="field-sub">ユーザーを選択（複数選択可能）</div>
+          {user_checks_html}
+        </div>
+        <div style="margin-top:10px;"><input type="text" name="reward_text" placeholder="ポイント・チケットの配布（あれば）"></div>
+        <button type="submit" class="btn-blue">お知らせの追加（個人へ）</button>
+      </form>
+    </div>
+
+    <div class="panel-card">
+      <div class="panel-title">期間限定イベント\nボタン設置</div>
+      <form method="post">
+        <input type="hidden" name="section" value="event_button_save">
+        <input type="text" name="event_label" value="{event_cfg.get('label','')}" placeholder="ボタン表示名">
+        <div style="margin-top:10px;"><input type="text" name="event_url" value="{event_cfg.get('url','')}" placeholder="とび先URL"></div>
+        <div style="margin-top:10px;"><input type="datetime-local" name="event_start" value="{event_cfg.get('start_at','')}" placeholder="表示開始日時"></div>
+        <div style="margin-top:10px;"><input type="datetime-local" name="event_end" value="{event_cfg.get('end_at','')}" placeholder="表示終了日時"></div>
+        <button type="submit" class="btn-blue">反映</button>
+      </form>
+    </div>
+
+    <div class="panel-card">
+      <div class="panel-title">チャット</div>
+      <a href="{url_for('chat_page')}" class="btn-blue">チャット一覧へ</a>
+      <div style="margin-top:12px;">
+        <div class="field-sub">現在開いているチャット</div>
+        {chat_links_html}
+      </div>
+    </div>
     """
-    return render_shell(None, "管理者画面", html, is_admin_screen=True)
+    return render_shell("管理者画面", body, user=None, active_nav="", show_pills=False, msg=msg)
+
+
+@app.route("/health")
+def health():
+    return jsonify({"status": "ok"})
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port, debug=True)
+    port = int(os.environ.get("PORT", "5050"))
+    app.run(host="0.0.0.0", port=port, debug=False)
