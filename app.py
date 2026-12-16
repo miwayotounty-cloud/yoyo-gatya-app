@@ -62,6 +62,11 @@ DEFAULT_PICKUPS = [
     },
 ]
 
+DEFAULT_TICKET_ITEMS = [
+    {"id": 1, "title": "限定ボイス", "desc": "チケットで交換できる特典ボイスです。", "cost": 3, "need_chat": False},
+    {"id": 2, "title": "個別メッセージ枠", "desc": "交換後に管理者とチャットでやり取りできます。", "cost": 10, "need_chat": True},
+]
+
 DEFAULT_ANNOUNCEMENTS = [
     {
         "id": 1,
@@ -628,7 +633,7 @@ def render_shell(user, page_title, content_html, extra_script=""):
   </div>
 
   <nav class="bottom-bar">
-    <a class="bottom-btn" href="{{ url_for('notices_page') }}">お知らせ</a>
+    <a class="bottom-btn" href="{{ url_for('ticket_page') }}">チケット交換</a>
     <a class="bottom-btn" href="{{ url_for('index') }}">ガチャ画面</a>
     <a class="bottom-btn" href="{{ url_for('home_page') }}">ホーム</a>
   </nav>
@@ -899,6 +904,46 @@ def api_spin():
     )
 
 
+@app.route("/tickets", methods=["GET", "POST"])
+def ticket_page():
+    user = get_current_user()
+    if not user:
+        return redirect(url_for("setup_user"))
+    msg = ""
+    if request.method == "POST":
+        item_id = int(request.form.get("item_id", 0) or 0)
+        target = next((x for x in DEFAULT_TICKET_ITEMS if x["id"] == item_id), None)
+        cur_tix = int(user.get("tickets", 0) or 0)
+        if target and cur_tix >= target["cost"]:
+            user["tickets"] = cur_tix - target["cost"]
+            col = list(user.get("collection") or [])
+            col.append(target["title"])
+            user["collection"] = col
+            save_user_data(user)
+            user = get_current_user()
+            msg = f"「{target['title']}」を交換しました！"
+        else:
+            msg = "チケットが足りません。"
+
+    cards = "".join(
+        [
+            f"""
+            <form method="post" class="blue-frame" style="margin-bottom:14px;">
+              <input type="hidden" name="item_id" value="{it['id']}" />
+              <div style="font-size:18px;font-weight:900;">{it['title']}</div>
+              <div style="font-size:13px;font-weight:800;margin:6px 0 10px;">{it['desc']}</div>
+              <button type="submit" style="background:#c9defc;color:#090d16;border:none;border-radius:999px;padding:10px 18px;font-weight:900;box-shadow:3px 4px 0 #fde68a;cursor:pointer;">
+                交換する！ {it['cost']}枚
+              </button>
+            </form>
+            """
+            for it in DEFAULT_TICKET_ITEMS
+        ]
+    )
+    msg_banner = f"<div style='background:#fef08a;color:#090d16;padding:10px;border-radius:10px;font-weight:800;margin-bottom:12px;'>{msg}</div>" if msg else ""
+    return render_shell(user, "チケット交換", f"{msg_banner}{cards}")
+
+
 @app.route("/home", methods=["GET", "POST"])
 def home_page():
     user = get_current_user()
@@ -1152,18 +1197,18 @@ def admin_dashboard():
 
     ann_list_html = "".join(
         [
-            f"<div style='padding:8px 0;border-bottom:1px solid rgba(0,0,0,0.12);'>"
-            f"<div style='font-size:13px;font-weight:800;margin-bottom:6px;line-height:1.4;'>"
+            f"<div style='padding:10px 0;border-bottom:1px solid rgba(0,0,0,0.12);'>"
+            f"<div style='font-size:13px;font-weight:800;margin-bottom:8px;line-height:1.4;'>"
             f"<b>{a.get('title')}</b>（{a.get('date')}）"
             f"</div>"
             f"<form method='post' style='margin:0;'>"
             f"<input type='hidden' name='action' value='delete_announcement' />"
             f"<input type='hidden' name='ann_id' value='{a.get('id')}' />"
-            f"<button type='submit' style='background:#ef4444;color:#fff;border:none;border-radius:8px;padding:8px 16px;min-height:36px;font-size:13px;font-weight:900;cursor:pointer;'>このお知らせを削除</button>"
+            f"<button type='submit' style='background:#ef4444;color:#fff;border:none;border-radius:8px;padding:10px 18px;min-height:40px;font-size:13px;font-weight:900;cursor:pointer;'>このお知らせを削除</button>"
             f"</form></div>"
             for a in anns
         ]
-    )
+    ) or "<div style='font-size:12px;opacity:0.75;padding:8px 0;'>登録済みのお知らせはありません。</div>"
 
     html = f"""
     {"<div style='background:#fef08a;color:#090d16;padding:10px;border-radius:10px;font-weight:800;margin-bottom:12px;'>" + msg + "</div>" if msg else ""}
@@ -1189,17 +1234,22 @@ def admin_dashboard():
 
     {pickup_sections}
 
-    <form method="post" class="blue-frame" style="margin-bottom:14px;">
-      <input type="hidden" name="action" value="add_announcement" />
-      <div style="font-size:17px;font-weight:900;margin-bottom:6px;">お知らせの追加・削除</div>
-      <input type="text" name="ann_title" class="input-box" placeholder="お知らせタイトル" required />
-      <input type="text" name="ann_date" class="input-box" placeholder="日付（例: 2026年12月20日）" value="{datetime.now().strftime('%Y年%m月%d日')}" />
-      <textarea name="ann_body" rows="3" class="input-box" placeholder="お知らせ本文" required></textarea>
-      <button type="submit" style="width:100%;background:#1d4ed8;color:#fff;border:none;border-radius:10px;padding:10px;font-weight:900;cursor:pointer;">
-        お知らせを追加
-      </button>
-      <div style="margin-top:10px;">{ann_list_html}</div>
-    </form>
+    <div class="blue-frame" style="margin-bottom:14px;">
+      <form method="post">
+        <input type="hidden" name="action" value="add_announcement" />
+        <div style="font-size:17px;font-weight:900;margin-bottom:6px;">お知らせの追加</div>
+        <input type="text" name="ann_title" class="input-box" placeholder="お知らせタイトル" required />
+        <input type="text" name="ann_date" class="input-box" placeholder="日付（例: 2026年12月20日）" value="{datetime.now().strftime('%Y年%m月%d日')}" />
+        <textarea name="ann_body" rows="3" class="input-box" placeholder="お知らせ本文" required></textarea>
+        <button type="submit" style="width:100%;background:#1d4ed8;color:#fff;border:none;border-radius:10px;padding:10px;font-weight:900;cursor:pointer;">
+          お知らせを追加
+        </button>
+      </form>
+      <div style="margin-top:16px;padding-top:12px;border-top:2px solid rgba(0,0,0,0.12);">
+        <div style="font-size:14px;font-weight:900;margin-bottom:6px;">登録済みお知らせ一覧（削除）</div>
+        {ann_list_html}
+      </div>
+    </div>
 
     <form method="post" class="blue-frame">
       <input type="hidden" name="action" value="save_event_button" />
