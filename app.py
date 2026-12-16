@@ -1086,7 +1086,7 @@ def admin_dashboard():
     issued_codes = get_issued_codes()
     codes_list_html = "".join(
         [
-            f"<div style='font-size:12px;font-weight:800;padding:5px 0;border-bottom:1px solid rgba(0,0,0,0.1);'>"
+            f"<div style='font-size:12px;font-weight:800;padding:6px 0;border-bottom:1px solid rgba(0,0,0,0.1);'>"
             f"<b>{info.get('code')}</b> → ユーザー: <b>{info.get('listener_name')}</b>（同期pt: {synced_pts.get(info.get('listener_name'), info.get('points', 0))}pt）"
             f"</div>"
             for _, info in issued_codes.items()
@@ -1097,13 +1097,15 @@ def admin_dashboard():
     for pk in pickups:
         prizes_rows = "".join(
             [
-                f"<div style='display:flex;justify-content:space-between;align-items:center;font-size:12px;font-weight:800;padding:4px 0;border-bottom:1px solid rgba(0,0,0,0.08);'>"
-                f"<span>[{p.get('rarity')}] {p.get('name')}（確率重み: {p.get('weight')} / {p.get('tier')}）</span>"
+                f"<div style='padding:8px 0;border-bottom:1px solid rgba(0,0,0,0.12);'>"
+                f"<div style='font-size:13px;font-weight:800;margin-bottom:6px;line-height:1.4;'>"
+                f"[{p.get('rarity')}] {p.get('name')}（確率重み: {p.get('weight')} / {p.get('tier')}）"
+                f"</div>"
                 f"<form method='post' style='margin:0;'>"
                 f"<input type='hidden' name='action' value='delete_prize' />"
                 f"<input type='hidden' name='slot' value='{pk['slot']}' />"
                 f"<input type='hidden' name='prize_id' value='{p.get('id')}' />"
-                f"<button type='submit' style='background:#ef4444;color:#fff;border:none;border-radius:6px;padding:3px 8px;font-size:11px;cursor:pointer;'>削除</button>"
+                f"<button type='submit' style='background:#ef4444;color:#fff;border:none;border-radius:8px;padding:8px 16px;min-height:36px;font-size:13px;font-weight:900;cursor:pointer;'>この景品を削除</button>"
                 f"</form></div>"
                 for p in pk["prizes"]
             ]
@@ -1128,7 +1130,7 @@ def admin_dashboard():
 
           <div style="font-size:13px;font-weight:900;margin-top:10px;">景品一覧（追加・削除）</div>
           {prizes_rows}
-          <form method="post" style="margin-top:8px;display:grid;gap:6px;">
+          <form method="post" style="margin-top:10px;display:grid;gap:6px;">
             <input type="hidden" name="action" value="add_prize" />
             <input type="hidden" name="slot" value="{pk['slot']}" />
             <input type="text" name="prize_name" class="input-box" style="margin-bottom:2px;" placeholder="景品名" required />
@@ -1141,7 +1143,7 @@ def admin_dashboard():
                 <option value="miss">チケット枠</option>
               </select>
             </div>
-            <button type="submit" style="background:#0f766e;color:#fff;border:none;border-radius:10px;padding:8px;font-weight:900;cursor:pointer;">
+            <button type="submit" style="background:#0f766e;color:#fff;border:none;border-radius:10px;padding:9px;font-weight:900;cursor:pointer;">
               景品を追加
             </button>
           </form>
@@ -1150,12 +1152,14 @@ def admin_dashboard():
 
     ann_list_html = "".join(
         [
-            f"<div style='display:flex;justify-content:space-between;align-items:center;font-size:12px;font-weight:800;padding:6px 0;border-bottom:1px solid rgba(0,0,0,0.1);'>"
-            f"<span><b>{a.get('title')}</b>（{a.get('date')}）</span>"
+            f"<div style='padding:8px 0;border-bottom:1px solid rgba(0,0,0,0.12);'>"
+            f"<div style='font-size:13px;font-weight:800;margin-bottom:6px;line-height:1.4;'>"
+            f"<b>{a.get('title')}</b>（{a.get('date')}）"
+            f"</div>"
             f"<form method='post' style='margin:0;'>"
             f"<input type='hidden' name='action' value='delete_announcement' />"
             f"<input type='hidden' name='ann_id' value='{a.get('id')}' />"
-            f"<button type='submit' style='background:#ef4444;color:#fff;border:none;border-radius:6px;padding:3px 8px;font-size:11px;cursor:pointer;'>削除</button>"
+            f"<button type='submit' style='background:#ef4444;color:#fff;border:none;border-radius:8px;padding:8px 16px;min-height:36px;font-size:13px;font-weight:900;cursor:pointer;'>このお知らせを削除</button>"
             f"</form></div>"
             for a in anns
         ]
