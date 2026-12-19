@@ -1173,6 +1173,14 @@ def admin_page():
                 persist_state_snapshot()
                 msg = f"交換商品「{title}」を登録しました。"
 
+        elif sec == "delete_product":
+            prod_id = request.form.get("product_id")
+            if prod_id:
+                target = next((p for p in DB["ticket_products"] if str(p.get("id")) == str(prod_id)), None)
+                DB["ticket_products"] = [p for p in DB["ticket_products"] if str(p.get("id")) != str(prod_id)]
+                persist_state_snapshot()
+                msg = f"交換商品「{target.get('title', '商品') if target else prod_id}」を削除しました。"
+
         elif sec == "send_present":
             uid = int(request.form.get("user_id", "0"))
             message = (request.form.get("message") or "").strip()
@@ -1293,6 +1301,32 @@ def admin_page():
         ]
     )
 
+    product_rows = "".join(
+        [
+            f"""
+            <div class='box'>
+              <div style='display:flex;justify-content:space-between;align-items:center;gap:8px;'>
+                <strong>{p['title']}</strong>
+                <span class='rate-pill'>🎫 {p['cost']}枚</span>
+              </div>
+              <div style='font-size:12px;color:#475569;margin-top:4px;'>{p.get('description','')}</div>
+              {f"<img class='media-thumb' style='margin-top:6px;' src='/media/product/{p['id']}' alt='{p['title']}'><div style='text-align:right;margin-bottom:6px;'><a class='btn-dl' href='/media/product/{p['id']}?download=1'>ダウンロード</a></div>" if p.get("image") else ""}
+              <div style='margin-top:8px;'>
+                <button type='submit' form='del_prod_{p['id']}' class='btn-danger' onclick="return confirm('この交換商品を削除しますか？');">削除</button>
+              </div>
+            </div>
+            """
+            for p in DB["ticket_products"]
+        ]
+    ) or "<div class='box'>登録済みの交換商品はありません。</div>"
+
+    delete_product_forms = "".join(
+        [
+            f"<form id='del_prod_{p['id']}' method='post' style='display:none;'><input type='hidden' name='section' value='delete_product'><input type='hidden' name='product_id' value='{p['id']}'></form>"
+            for p in DB["ticket_products"]
+        ]
+    )
+
     dup_rates = get_dup_ticket_rates()
 
     pending_cnt = sum(1 for d in DB["yoyo_sync"]["pending_deductions"] if not d.get("acked"))
@@ -1410,6 +1444,8 @@ def admin_page():
         <img id="prod_img_prev" class="media-thumb" style="display:none;margin-top:8px;" alt="preview">
         <button type="submit" style="width:100%;">商品を登録</button>
       </form>
+      <div style="margin-top:10px;"><strong style="font-size:13px;">登録済み交換商品</strong>{product_rows}</div>
+      {delete_product_forms}
       <div style="margin-top:10px;"><strong style="font-size:13px;">最近の交換履歴</strong>{red_html}</div>
     </div>
 
