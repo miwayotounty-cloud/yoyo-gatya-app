@@ -29,13 +29,13 @@ DB = {
         "limited": {"key": "limited", "kind": "limited", "title": "期間限定 Pick UP", "start_at": "", "end_at": "", "image": ""},
     },
     "items": [
-        {"id": 1, "pickup_key": "perm_1", "name": "交換チケット ×1", "rarity": "SR", "weight": 25, "ticket_grant": 1, "image": ""},
-        {"id": 2, "pickup_key": "perm_1", "name": "限定アクリルスタンド", "rarity": "SSR", "weight": 10, "ticket_grant": 0, "image": ""},
-        {"id": 3, "pickup_key": "perm_1", "name": "応援ステッカー", "rarity": "R", "weight": 65, "ticket_grant": 0, "image": ""},
-        {"id": 4, "pickup_key": "perm_2", "name": "交換チケット ×2", "rarity": "SSR", "weight": 15, "ticket_grant": 2, "image": ""},
-        {"id": 5, "pickup_key": "perm_2", "name": "缶バッジ", "rarity": "R", "weight": 85, "ticket_grant": 0, "image": ""},
-        {"id": 6, "pickup_key": "limited", "name": "イベント限定タペストリー", "rarity": "UR", "weight": 20, "ticket_grant": 1, "image": ""},
-        {"id": 7, "pickup_key": "limited", "name": "ミニカード", "rarity": "R", "weight": 80, "ticket_grant": 0, "image": ""},
+        {"id": 1, "pickup_key": "perm_1", "name": "交換チケット ×1", "rarity": "SR", "weight": 25.0, "ticket_grant": 1, "image": ""},
+        {"id": 2, "pickup_key": "perm_1", "name": "限定アクリルスタンド", "rarity": "SSR", "weight": 10.0, "ticket_grant": 0, "image": ""},
+        {"id": 3, "pickup_key": "perm_1", "name": "応援ステッカー", "rarity": "R", "weight": 65.0, "ticket_grant": 0, "image": ""},
+        {"id": 4, "pickup_key": "perm_2", "name": "交換チケット ×2", "rarity": "SSR", "weight": 15.0, "ticket_grant": 2, "image": ""},
+        {"id": 5, "pickup_key": "perm_2", "name": "缶バッジ", "rarity": "R", "weight": 85.0, "ticket_grant": 0, "image": ""},
+        {"id": 6, "pickup_key": "limited", "name": "イベント限定タペストリー", "rarity": "UR", "weight": 20.0, "ticket_grant": 1, "image": ""},
+        {"id": 7, "pickup_key": "limited", "name": "ミニカード", "rarity": "R", "weight": 80.0, "ticket_grant": 0, "image": ""},
     ],
     "inventory": [],
     "ticket_products": [
@@ -51,6 +51,8 @@ DB = {
     },
     "settings": {"admin_gmail": ""},
 }
+
+LAST_SB_ERROR = ""
 
 
 def has_supabase():
@@ -75,28 +77,49 @@ def normalize_user(u):
     return row
 
 
+def merge_users(remote_rows, local_rows):
+    merged = {}
+    for u in local_rows or []:
+        nu = normalize_user(u)
+        key = nu.get("token") or f"local_{nu.get('id')}"
+        merged[key] = nu
+    for u in remote_rows or []:
+        nu = normalize_user(u)
+        key = nu.get("token") or f"remote_{nu.get('id')}"
+        if key in merged:
+            # ローカル側に新しいポイント/チケットがあれば保持しつつIDを合わせる
+            local_u = merged[key]
+            nu["points"] = local_u.get("points", nu["points"])
+            nu["tickets"] = local_u.get("tickets", nu["tickets"])
+        merged[key] = nu
+    return list(merged.values())
+
+
 def sb_get(table, params=None):
-    rows = list(DB.get(table, []))
-    if has_supabase():
-        try:
-            r = requests.get(
-                f"{SUPABASE_URL}/rest/v1/{table}",
-                headers=sb_headers(),
-                params=params or {},
-                timeout=12,
-            )
-            if r.status_code < 400:
-                data = r.json()
-                if isinstance(data, list):
-                    rows = data
-        except Exception:
-            pass
-    if table == "users":
-        return [normalize_user(u) for u in rows]
-    return rows
+    local_rows = list(DB.get(table, []))
+    if not has_supabase():
+        return [normalize_user(u) for u in local_rows] if table == "users" else local_rows
+    try:
+        r = requests.get(
+            f"{SUPABASE_URL}/rest/v1/{table}",
+            headers=sb_headers(),
+            params=params or {},
+            timeout=12,
+        )
+        if r.status_code < 400:
+            data = r.json()
+            if isinstance(data, list):
+                if table == "users":
+                    return merge_users(data, local_rows)
+                return data
+    except Exception:
+        pass
+    return [normalize_user(u) for u in local_rows] if table == "users" else local_rows
 
 
 def sb_insert(table, payload):
+    global LAST_SB_ERROR
+    LAST_SB_ERROR = ""
     rows = DB.setdefault(table, [])
     rec = dict(payload)
     if "id" not in rec:
@@ -116,12 +139,14 @@ def sb_insert(table, payload):
             )
             if r.status_code < 400 and isinstance(r.json(), list) and r.json():
                 inserted = dict(r.json()[0])
+                inserted.setdefault("token", payload.get("token", ""))
                 inserted.setdefault("tickets", int(payload.get("tickets", 0)))
                 inserted.setdefault("points", int(payload.get("points", 0)))
                 rows[-1] = inserted
-                return inserted
-        except Exception:
-            pass
+                return normalize_user(inserted) if table == "users" else inserted
+            LAST_SB_ERROR = f"Supabase {r.status_code}: {r.text[:200]}"
+        except Exception as e:
+            LAST_SB_ERROR = f"Supabase接続エラー: {e}"
     return normalize_user(rec) if table == "users" else rec
 
 
@@ -186,6 +211,7 @@ def persist_state_snapshot():
     if not has_supabase():
         return
     snap = {
+        "users": DB["users"],
         "pickups": DB["pickups"],
         "items": DB["items"],
         "ticket_products": DB["ticket_products"],
@@ -233,7 +259,7 @@ def load_state_snapshot():
         ).json()
         if rows and rows[0].get("value"):
             snap = json.loads(rows[0]["value"])
-            for k in ("pickups", "items", "ticket_products", "present_box", "redemptions", "yoyo_sync", "settings"):
+            for k in ("users", "pickups", "items", "ticket_products", "present_box", "redemptions", "yoyo_sync", "settings"):
                 if k in snap:
                     DB[k] = snap[k]
             DB["yoyo_sync"].setdefault("known_users", [])
@@ -368,6 +394,11 @@ function bindFileToHidden(fileId, hiddenId) {
     r.readAsDataURL(file);
   });
 }
+function copyText(txt) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(() => alert("専用URLをコピーしました！"));
+  }
+}
 document.addEventListener("DOMContentLoaded", () => {
   ["perm_1", "perm_2", "limited"].forEach(k => bindFileToHidden("img_file_" + k, "img_hidden_" + k));
   bindFileToHidden("item_img_file", "item_img_hidden");
@@ -386,6 +417,14 @@ def page_shell(title, body, msg=""):
     )
 
 
+def get_pickup_weight_totals():
+    totals = {}
+    for it in DB["items"]:
+        k = it.get("pickup_key", "perm_1")
+        totals[k] = totals.get(k, 0.0) + max(0.0, float(it.get("weight") or 0.0))
+    return totals
+
+
 @app.route("/")
 def root():
     return page_shell(
@@ -393,7 +432,7 @@ def root():
         """
         <div class="card" style="text-align:center;">
           <h2>ログイン不要・専用URLガチャ</h2>
-          <p>このアプリはログイン不要です。管理者から発行された<strong>あなた専用URL</strong>（<code>/u/xxxxx</code>）からアクセスしてください。</p>
+          <p>このアプリはログイン不要です。管理者から発行された<strong>あなた専用URL</strong>（<code>/u/xxxxx</code>）からアクセスすると、その人だけのガチャ画面が開きます。</p>
           <a class="btn" href="/admin">管理者画面へ</a>
         </div>
         """,
@@ -474,7 +513,7 @@ def user_home(token):
                         msg = "このピックアップには景品が登録されていません。"
                     else:
                         new_pts = cur_pts - cost
-                        sb_patch("users", {"id": f"eq.{user['id']}"}, {"points": new_pts})
+                        sb_patch("users", {"token": f"eq.{token}"}, {"points": new_pts})
                         user["points"] = new_pts
                         DB["yoyo_sync"]["pending_deductions"].append(
                             {
@@ -486,7 +525,7 @@ def user_home(token):
                                 "created_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                             }
                         )
-                        weights = [max(1, int(it.get("weight", 1))) for it in pool]
+                        weights = [max(0.0001, float(it.get("weight") or 0.0001)) for it in pool]
                         results = []
                         granted_tickets = 0
                         for _ in range(count):
@@ -512,7 +551,7 @@ def user_home(token):
                                 )
                         if granted_tickets:
                             user["tickets"] = int(user.get("tickets", 0)) + granted_tickets
-                            sb_patch("users", {"id": f"eq.{user['id']}"}, {"tickets": user["tickets"]})
+                            sb_patch("users", {"token": f"eq.{token}"}, {"tickets": user["tickets"]})
                         persist_state_snapshot()
                         msg = f"{count}回ガチャ結果: " + "、".join(results)
 
@@ -528,7 +567,7 @@ def user_home(token):
                     msg = f"チケットが足りません（必要: {cost}枚 / 所持: {user.get('tickets', 0)}枚）。"
                 else:
                     user["tickets"] = int(user.get("tickets", 0)) - cost
-                    sb_patch("users", {"id": f"eq.{user['id']}"}, {"tickets": user["tickets"]})
+                    sb_patch("users", {"token": f"eq.{token}"}, {"tickets": user["tickets"]})
                     DB["redemptions"].append(
                         {
                             "id": len(DB["redemptions"]) + 1,
@@ -556,7 +595,7 @@ def user_home(token):
                 gift["claimed"] = True
                 user["points"] = int(user.get("points", 0)) + int(gift.get("points", 0))
                 user["tickets"] = int(user.get("tickets", 0)) + int(gift.get("tickets", 0))
-                sb_patch("users", {"id": f"eq.{user['id']}"}, {"points": user["points"], "tickets": user["tickets"]})
+                sb_patch("users", {"token": f"eq.{token}"}, {"points": user["points"], "tickets": user["tickets"]})
                 persist_state_snapshot()
                 msg = f"プレゼントを受け取りました（+{gift.get('points',0)}p / +{gift.get('tickets',0)}枚）。"
 
@@ -646,8 +685,12 @@ def user_home(token):
                 else ""
             )
             pool = [it for it in DB["items"] if it.get("pickup_key") == cur_p["key"]]
+            total_w = sum(max(0.0, float(it.get("weight") or 0.0)) for it in pool) or 1.0
             pool_html = "".join(
-                [f"<span class='pill' style='background:#dbeafe;color:#0f172a;margin:2px;'>{it['name']} ({it['rarity']} / 重み{it['weight']})</span>" for it in pool]
+                [
+                    f"<span class='pill' style='background:#dbeafe;color:#0f172a;margin:2px;'>{it['name']} ({it['rarity']} / {float(it['weight'])/total_w*100:.2f}%)</span>"
+                    for it in pool
+                ]
             )
             body = topbar + f"""
             <div class="card" style="text-align:center;">
@@ -696,6 +739,8 @@ def admin_login():
 @admin_required
 def admin_page():
     msg = ""
+    base_url = request.host_url.rstrip("/")
+
     if request.method == "POST":
         sec = request.form.get("section")
         if sec == "create_user":
@@ -705,19 +750,30 @@ def admin_page():
                 tok = secrets.token_urlsafe(8)
                 u = sb_insert("users", {"name": name, "token": tok, "points": yoyo_pts, "tickets": 0})
                 persist_state_snapshot()
-                msg = f"{name} さんの専用URLを発行しました: /u/{u.get('token', tok)}"
+                full_url = f"{base_url}/u/{u.get('token', tok)}"
+                err_note = f"（注意: {LAST_SB_ERROR}）" if LAST_SB_ERROR else ""
+                msg = f"{name} さんの専用ガチャURLを発行しました: {full_url} {err_note}"
             else:
                 msg = "ヨヨに登録された名前を選択してください。"
 
         elif sec == "delete_user":
             uid = request.form.get("user_id")
-            if uid:
-                target = next((u for u in sb_get("users") if str(u.get("id")) == str(uid)), None)
-                sb_delete("users", {"id": f"eq.{uid}"})
-                DB["present_box"] = [g for g in DB["present_box"] if str(g.get("user_id")) != str(uid)]
-                DB["inventory"] = [x for x in DB["inventory"] if str(x.get("user_id")) != str(uid)]
+            tok = request.form.get("token")
+            if uid or tok:
+                target = next(
+                    (u for u in sb_get("users") if (tok and u.get("token") == tok) or (uid and str(u.get("id")) == str(uid))),
+                    None,
+                )
+                if tok:
+                    sb_delete("users", {"token": f"eq.{tok}"})
+                    DB["users"] = [u for u in DB["users"] if u.get("token") != tok]
+                if uid:
+                    sb_delete("users", {"id": f"eq.{uid}"})
+                    DB["users"] = [u for u in DB["users"] if str(u.get("id")) != str(uid)]
+                    DB["present_box"] = [g for g in DB["present_box"] if str(g.get("user_id")) != str(uid)]
+                    DB["inventory"] = [x for x in DB["inventory"] if str(x.get("user_id")) != str(uid)]
                 persist_state_snapshot()
-                msg = f"「{target.get('name', 'ユーザー') if target else uid}」のアカウント・専用URLを削除しました。"
+                msg = f"「{target.get('name', 'ユーザー') if target else uid}」の専用URL・アカウントを削除しました。"
 
         elif sec == "save_pickup":
             k = request.form.get("pickup_key")
@@ -736,6 +792,10 @@ def admin_page():
             k = request.form.get("pickup_key", "perm_1")
             name = (request.form.get("name") or "").strip()
             if name:
+                try:
+                    w_val = float(request.form.get("weight") or 10.0)
+                except ValueError:
+                    w_val = 10.0
                 max_id = max([int(x["id"]) for x in DB["items"]] or [0]) + 1
                 DB["items"].append(
                     {
@@ -743,7 +803,7 @@ def admin_page():
                         "pickup_key": k,
                         "name": name,
                         "rarity": (request.form.get("rarity") or "R").strip(),
-                        "weight": max(1, int(request.form.get("weight") or 10)),
+                        "weight": max(0.0001, w_val),
                         "ticket_grant": max(0, int(request.form.get("ticket_grant") or 0)),
                         "image": (request.form.get("image") or "").strip(),
                     }
@@ -761,11 +821,16 @@ def admin_page():
 
         elif sec == "update_weights":
             for it in DB["items"]:
-                val = request.form.get(f"weight_{it['id']}")
-                if val is not None and val.isdigit():
-                    it["weight"] = max(1, int(val))
+                raw = request.form.get(f"weight_{it['id']}")
+                if raw is not None and raw != "":
+                    try:
+                        w_val = float(raw)
+                        if w_val > 0:
+                            it["weight"] = w_val
+                    except ValueError:
+                        pass
             persist_state_snapshot()
-            msg = "排出確率を更新しました。"
+            msg = "排出重み（確率）を更新しました。"
 
         elif sec == "add_product":
             title = (request.form.get("title") or "").strip()
@@ -831,13 +896,20 @@ def admin_page():
     user_list = "".join(
         [
             f"""
-            <div class='box' style='display:flex;justify-content:space-between;align-items:center;gap:8px;'>
-              <div><strong>{u.get('name','')}</strong> — <code>/u/{u.get('token','')}</code> ({u.get('points',0)}p / {u.get('tickets',0)}枚)</div>
-              <form method='post' style='margin:0;'>
-                <input type='hidden' name='section' value='delete_user'>
-                <input type='hidden' name='user_id' value='{u.get('id')}'>
-                <button type='submit' class='btn-danger'>削除</button>
-              </form>
+            <div class='box' style='display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;'>
+              <div>
+                <strong>{u.get('name','')}</strong> ({u.get('points',0)}p / {u.get('tickets',0)}枚)<br>
+                <a href='/u/{u.get('token','')}' target='_blank'>{base_url}/u/{u.get('token','')}</a>
+              </div>
+              <div style='display:flex;gap:6px;'>
+                <button type='button' class='btn-sm' onclick="copyText('{base_url}/u/{u.get('token','')}')">コピー</button>
+                <form method='post' style='margin:0;'>
+                  <input type='hidden' name='section' value='delete_user'>
+                  <input type='hidden' name='user_id' value='{u.get('id')}'>
+                  <input type='hidden' name='token' value='{u.get('token','')}'>
+                  <button type='submit' class='btn-danger'>削除</button>
+                </form>
+              </div>
             </div>
             """
             for u in users
@@ -862,13 +934,14 @@ def admin_page():
         </form>
         """
 
+    totals = get_pickup_weight_totals()
     item_rows = "".join(
         [
             f"""
             <div class='box' style='display:flex;justify-content:space-between;align-items:center;gap:8px;'>
-              <span>[{it['pickup_key']}] <strong>{it['name']}</strong> ({it['rarity']} / チケット+{it.get('ticket_grant',0)})</span>
+              <span>[{it['pickup_key']}] <strong>{it['name']}</strong> ({it['rarity']} / チケット+{it.get('ticket_grant',0)} / 実効 {float(it['weight'])/max(0.0001, totals.get(it['pickup_key'], 1.0))*100:.2f}%)</span>
               <div style='display:flex;align-items:center;gap:6px;'>
-                <input type='number' name='weight_{it['id']}' value='{it['weight']}' style='width:84px;'>
+                <input type='number' step='0.01' min='0.01' name='weight_{it['id']}' value='{it['weight']}' style='width:96px;'>
                 <button type='submit' form='del_item_{it['id']}' class='btn-danger'>削除</button>
               </div>
             </div>
@@ -900,7 +973,7 @@ def admin_page():
 
     body = f"""
     <div class="card">
-      <h3>1. 専用URL発行（ログイン不要）</h3>
+      <h3>1. 専用ガチャURL発行（ログイン不要）</h3>
       <form method="post">
         <input type="hidden" name="section" value="create_user">
         <label>ヨヨに登録された名前から選択</label>
@@ -937,7 +1010,7 @@ def admin_page():
         </select>
         <label>景品名</label><input type="text" name="name">
         <label>レアリティ</label><input type="text" name="rarity" value="R">
-        <label>排出重み</label><input type="number" name="weight" value="10">
+        <label>排出重み（小数可・例: 0.33）</label><input type="number" step="0.01" min="0.01" name="weight" value="10">
         <label>獲得チケット数（0ならグッズ扱い）</label><input type="number" name="ticket_grant" value="0">
         <label>景品画像（ファイル選択）</label>
         <input id="item_img_file" type="file" accept="image/*">
@@ -946,7 +1019,7 @@ def admin_page():
       </form>
       <form method="post" class="box">
         <input type="hidden" name="section" value="update_weights">
-        <strong>景品一覧・排出確率（重み）一括更新・削除</strong>
+        <strong>景品一覧・排出重み（小数可）一括更新・削除</strong>
         {item_rows}
         <button type="submit">確率を保存</button>
       </form>
