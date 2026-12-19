@@ -23,6 +23,9 @@ SYNC_TOKEN = os.environ.get("SYNC_TOKEN", "yoyo-sync-secret-2026")
 GMAIL_SENDER = os.environ.get("GMAIL_SENDER", "")
 GMAIL_APP_PASSWORD = os.environ.get("GMAIL_APP_PASSWORD", "")
 
+DUP_RARITIES = ("R", "S", "SR", "UR")
+DEFAULT_DUP_RATES = {"R": 0, "S": 1, "SR": 2, "UR": 3}
+
 DB = {
     "users": [],
     "pickups": {
@@ -32,12 +35,12 @@ DB = {
     },
     "items": [
         {"id": 1, "pickup_key": "perm_1", "name": "交換チケット ×1", "rarity": "SR", "weight": 25.0, "ticket_grant": 1, "image": ""},
-        {"id": 2, "pickup_key": "perm_1", "name": "限定アクリルスタンド", "rarity": "SSR", "weight": 10.0, "ticket_grant": 0, "image": ""},
+        {"id": 2, "pickup_key": "perm_1", "name": "限定アクリルスタンド", "rarity": "UR", "weight": 10.0, "ticket_grant": 0, "image": ""},
         {"id": 3, "pickup_key": "perm_1", "name": "応援ステッカー", "rarity": "R", "weight": 65.0, "ticket_grant": 0, "image": ""},
-        {"id": 4, "pickup_key": "perm_2", "name": "交換チケット ×2", "rarity": "SSR", "weight": 15.0, "ticket_grant": 2, "image": ""},
+        {"id": 4, "pickup_key": "perm_2", "name": "交換チケット ×2", "rarity": "SR", "weight": 15.0, "ticket_grant": 2, "image": ""},
         {"id": 5, "pickup_key": "perm_2", "name": "缶バッジ", "rarity": "R", "weight": 85.0, "ticket_grant": 0, "image": ""},
         {"id": 6, "pickup_key": "limited", "name": "イベント限定タペストリー", "rarity": "UR", "weight": 20.0, "ticket_grant": 1, "image": ""},
-        {"id": 7, "pickup_key": "limited", "name": "ミニカード", "rarity": "R", "weight": 80.0, "ticket_grant": 0, "image": ""},
+        {"id": 7, "pickup_key": "limited", "name": "ミニカード", "rarity": "S", "weight": 80.0, "ticket_grant": 0, "image": ""},
     ],
     "inventory": [],
     "ticket_products": [
@@ -51,7 +54,10 @@ DB = {
         "synced_at": "",
         "pending_deductions": [],
     },
-    "settings": {"admin_gmail": ""},
+    "settings": {
+        "admin_gmail": "",
+        "dup_ticket_rates": dict(DEFAULT_DUP_RATES),
+    },
 }
 
 LAST_SB_ERROR = ""
@@ -265,6 +271,8 @@ def load_state_snapshot():
                 if k in snap:
                     DB[k] = snap[k]
             DB["yoyo_sync"].setdefault("known_users", [])
+            DB["settings"].setdefault("admin_gmail", "")
+            DB["settings"].setdefault("dup_ticket_rates", dict(DEFAULT_DUP_RATES))
     except Exception:
         pass
 
@@ -302,8 +310,26 @@ def find_user_by_token(token):
     return None
 
 
+def get_dup_ticket_rates() -> dict:
+    saved = (DB.get("settings") or {}).get("dup_ticket_rates") or {}
+    out = dict(DEFAULT_DUP_RATES)
+    for k, v in saved.items():
+        key = str(k).strip().upper()
+        if key:
+            try:
+                out[key] = max(0, int(v))
+            except Exception:
+                pass
+    return out
+
+
+def dup_ticket_value(rarity: str) -> int:
+    r = (rarity or "R").strip().upper()
+    rates = get_dup_ticket_rates()
+    return int(rates.get(r, 0))
+
+
 def decode_image_source(src: str):
-    """data URI または HTTP(S) URL から (mime, raw_bytes) を返す。"""
     src = (src or "").strip()
     if not src:
         return None, None
@@ -713,8 +739,7 @@ def user_home(token):
                         for _ in range(count):
                             chosen = random.choices(pool, weights=weights, k=1)[0]
                             results.append(chosen["name"])
-                            t_grant = int(chosen.get("ticket_grant", 0))
-                            granted_tickets += t_grant
+                            granted_tickets += int(chosen.get("ticket_grant", 0))
                             inv = next(
                                 (x for x in DB["inventory"] if x["user_id"] == user["id"] and x["item_id"] == chosen["id"]),
                                 None,
@@ -736,6 +761,22 @@ def user_home(token):
                             sb_patch("users", {"token": f"eq.{token}"}, {"tickets": user["tickets"]})
                         persist_state_snapshot()
                         msg = f"{count}回ガチャ結果: " + "、".join(results)
+
+        elif action == "convert_dup_to_ticket":
+            tab = "inv"
+            inv_id = int(request.form.get("inv_id", "0"))
+            inv = next((x for x in DB["inventory"] if int(x["id"]) == inv_id and x["user_id"] == user["id"]), None)
+            it = next((x for x in DB["items"] if x["id"] == inv["item_id"]), None) if inv else None
+            rarity = (it.get("rarity") or "R").strip().upper() if it else "R"
+            conv = dup_ticket_value(rarity)
+            if inv and it and int(inv.get("count", 0)) >= 2 and conv > 0:
+                inv["count"] = int(inv["count"]) - 1
+                user["tickets"] = int(user.get("tickets", 0)) + conv
+                sb_patch("users", {"token": f"eq.{token}"}, {"tickets": user["tickets"]})
+                persist_state_snapshot()
+                msg = f"「{it['name']}」({rarity})のダブり1個をチケット {conv}枚 に交換しました。"
+            else:
+                msg = "ダブり（2個以上所持）がないか、交換対象外のレアリティです。"
 
         elif action == "redeem":
             tab = "shop"
@@ -872,22 +913,40 @@ def user_home(token):
     elif tab == "inv":
         item_map = {it["id"]: it for it in DB["items"]}
         rows = [x for x in DB["inventory"] if x["user_id"] == user["id"]]
+        dup_rates = get_dup_ticket_rates()
         inv_blocks = []
         for x in rows:
             it = item_map.get(x["item_id"], {})
             it_id = it.get("id")
+            rarity = (it.get("rarity") or "R").strip().upper()
+            cnt = int(x.get("count", 0))
             img_part = ""
             if it.get("image") and it_id is not None:
                 img_part = (
                     f"<img class='media-thumb' src='/media/item/{it_id}' alt='{it.get('name','景品')}'>"
-                    f"<div style='text-align:right;'><a class='btn-dl' href='/media/item/{it_id}?download=1'>ダウンロード</a></div>"
+                    f"<div style='text-align:right;margin-bottom:6px;'><a class='btn-dl' href='/media/item/{it_id}?download=1'>ダウンロード</a></div>"
+                )
+            dup_btn = ""
+            conv = dup_ticket_value(rarity)
+            if cnt >= 2 and conv > 0:
+                dup_btn = (
+                    f"<form method='post' style='margin:6px 0 0;'>"
+                    f"<input type='hidden' name='action' value='convert_dup_to_ticket'>"
+                    f"<input type='hidden' name='tab' value='inv'>"
+                    f"<input type='hidden' name='inv_id' value='{x['id']}'>"
+                    f"<button class='btn-sm' type='submit'>ダブり1個を🎫+{conv}枚に交換</button></form>"
                 )
             inv_blocks.append(
                 f"<div class='box'><div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;'>"
-                f"<strong>{it.get('name','景品')}</strong><span class='rate-pill'>× {x['count']}</span></div>{img_part}</div>"
+                f"<strong>{it.get('name','景品')}</strong><span class='rate-pill'>{rarity} · × {cnt}</span></div>{img_part}{dup_btn}</div>"
             )
         inv_html = "".join(inv_blocks) or "<div class='box'>まだ獲得アイテムはありません。</div>"
-        body = f"<div class='card'><h3 style='margin:0 0 12px;'>獲得一覧</h3>{inv_html}</div>" + bottom_nav
+        rate_note = " / ".join([f"{rk}:{dup_rates.get(rk, 0)}枚" for rk in ("UR", "SR", "S", "R")])
+        body = (
+            f"<div class='card'><h3 style='margin:0 0 8px;'>獲得一覧</h3>"
+            f"<div style='font-size:12px;color:#475569;margin-bottom:10px;'>※所持2個以上のダブりは手動でチケットに交換できます（{rate_note}）。</div>"
+            f"{inv_html}</div>" + bottom_nav
+        )
 
     else:
         tabs_html = "".join(
@@ -1022,13 +1081,16 @@ def admin_page():
                     w_val = float(request.form.get("weight") or 10.0)
                 except ValueError:
                     w_val = 10.0
+                rarity = (request.form.get("rarity") or "R").strip().upper()
+                if rarity not in DUP_RARITIES:
+                    rarity = "R"
                 max_id = max([int(x["id"]) for x in DB["items"]] or [0]) + 1
                 DB["items"].append(
                     {
                         "id": max_id,
                         "pickup_key": k,
                         "name": name,
-                        "rarity": (request.form.get("rarity") or "R").strip(),
+                        "rarity": rarity,
                         "weight": max(0.0001, w_val),
                         "ticket_grant": max(0, int(request.form.get("ticket_grant") or 0)),
                         "image": (request.form.get("image") or "").strip(),
@@ -1057,6 +1119,18 @@ def admin_page():
                         pass
             persist_state_snapshot()
             msg = "排出重み（確率）を更新しました。"
+
+        elif sec == "save_dup_rates":
+            rates = {}
+            for rk in DUP_RARITIES:
+                raw = request.form.get(f"dup_rate_{rk}", "0")
+                try:
+                    rates[rk] = max(0, int(raw))
+                except ValueError:
+                    rates[rk] = 0
+            DB["settings"]["dup_ticket_rates"] = rates
+            persist_state_snapshot()
+            msg = f"レアリティ別ダブり交換チケット枚数を保存しました（{rates}）。"
 
         elif sec == "add_product":
             title = (request.form.get("title") or "").strip()
@@ -1194,6 +1268,8 @@ def admin_page():
         ]
     )
 
+    dup_rates = get_dup_ticket_rates()
+
     pending_cnt = sum(1 for d in DB["yoyo_sync"]["pending_deductions"] if not d.get("acked"))
     pending_html = "".join(
         [
@@ -1256,7 +1332,13 @@ def admin_page():
           <option value="limited">期間限定 Pick UP</option>
         </select>
         <label>景品名</label><input type="text" name="name">
-        <label>レアリティ</label><input type="text" name="rarity" value="R">
+        <label>レアリティ</label>
+        <select name="rarity">
+          <option value="R">R</option>
+          <option value="S">S</option>
+          <option value="SR">SR</option>
+          <option value="UR">UR</option>
+        </select>
         <label>排出重み（小数可・例: 0.33）</label><input type="number" step="0.01" min="0.01" name="weight" value="10">
         <label>獲得チケット数</label><input type="number" name="ticket_grant" value="0">
         <label>景品画像（ファイル選択）</label>
@@ -1272,6 +1354,15 @@ def admin_page():
         <button type="submit" style="width:100%;">確率を保存</button>
       </form>
       {delete_item_forms}
+      <form method="post" class="box">
+        <input type="hidden" name="section" value="save_dup_rates">
+        <strong>レアリティ別ダブり手動交換チケット枚数</strong>
+        <label>UR</label><input type="number" min="0" name="dup_rate_UR" value="{dup_rates.get('UR', 3)}">
+        <label>SR</label><input type="number" min="0" name="dup_rate_SR" value="{dup_rates.get('SR', 2)}">
+        <label>S</label><input type="number" min="0" name="dup_rate_S" value="{dup_rates.get('S', 1)}">
+        <label>R（0で交換不可）</label><input type="number" min="0" name="dup_rate_R" value="{dup_rates.get('R', 0)}">
+        <button type="submit" style="width:100%;">ダブり枚数を保存</button>
+      </form>
     </div>
 
     <div class="card">
