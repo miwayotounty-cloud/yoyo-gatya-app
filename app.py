@@ -87,7 +87,6 @@ def merge_users(remote_rows, local_rows):
         nu = normalize_user(u)
         key = nu.get("token") or f"remote_{nu.get('id')}"
         if key in merged:
-            # ローカル側に新しいポイント/チケットがあれば保持しつつIDを合わせる
             local_u = merged[key]
             nu["points"] = local_u.get("points", nu["points"])
             nu["tickets"] = local_u.get("tickets", nu["tickets"])
@@ -337,49 +336,135 @@ def admin_required(f):
 
 CSS = """
 <style>
-  * { box-sizing: border-box; }
+  :root {
+    --bg-top: #0b1736;
+    --bg-mid: #162d66;
+    --bg-bot: #274b9e;
+    --surface: rgba(255, 255, 255, 0.96);
+    --surface-soft: #f1f5ff;
+    --ink: #0f172a;
+    --muted: #64748b;
+    --accent: #38bdf8;
+    --accent-2: #6366f1;
+    --border: rgba(148, 163, 184, 0.28);
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   body {
     margin: 0;
-    font-family: "Hiragino Kaku Gothic ProN", "Yu Gothic", sans-serif;
-    background: linear-gradient(180deg, #0c235c 0%, #2452b8 60%, #5c89eb 100%);
+    font-family: -apple-system, BlinkMacSystemFont, "Hiragino Kaku Gothic ProN", "Yu Gothic", sans-serif;
+    background: radial-gradient(circle at 50% -10%, #3b82f6 0%, var(--bg-top) 55%, #070d1f 100%);
     min-height: 100vh;
-    color: #0f172a;
-    padding: 16px 12px 60px;
+    color: var(--ink);
+    padding: 0 0 88px;
   }
-  .wrap { max-width: 680px; margin: 0 auto; }
+  .sticky-head {
+    position: sticky; top: 0; z-index: 30;
+    backdrop-filter: blur(14px);
+    background: rgba(11, 23, 54, 0.82);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+    padding: 12px 16px;
+  }
+  .head-inner {
+    max-width: 540px; margin: 0 auto;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .brand-title { color: #fff; font-weight: 800; font-size: 15px; letter-spacing: 0.02em; }
+  .wallet { display: flex; gap: 6px; flex-shrink: 0; }
+  .chip {
+    background: rgba(255, 255, 255, 0.14); color: #e0f2fe;
+    border: 1px solid rgba(125, 211, 252, 0.35);
+    padding: 5px 10px; border-radius: 999px; font-size: 12px; font-weight: 700;
+  }
+  .wrap { max-width: 540px; margin: 0 auto; padding: 14px 14px 24px; }
   .card {
-    background: #eef5ff;
-    border: 3px solid #67e8f9;
-    border-radius: 20px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 24px;
     padding: 18px;
-    margin-bottom: 16px;
-    box-shadow: 0 6px 0 #1e3a8a;
+    margin-bottom: 14px;
+    box-shadow: 0 14px 32px rgba(2, 6, 23, 0.26);
   }
-  .topbar {
-    display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between;
-    margin-bottom: 14px; color: #fff; font-weight: 900;
+  .banner {
+    position: relative; overflow: hidden;
+    border-radius: 18px; background: linear-gradient(135deg, #1d4ed8, #7c3aed);
+    color: #fff; padding: 16px; margin-bottom: 12px;
   }
-  .pill { background: rgba(255,255,255,0.2); padding: 6px 12px; border-radius: 999px; font-size: 13px; }
-  .nav a {
-    color: #0c235c; background: #bae6fd; text-decoration: none; font-weight: 900;
-    padding: 7px 12px; border-radius: 999px; font-size: 13px; display: inline-block; margin-right: 6px;
+  .banner img {
+    width: 100%; max-height: 220px; object-fit: cover;
+    border-radius: 14px; display: block; margin-top: 10px;
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.25);
   }
-  label { display: block; font-weight: 900; margin: 10px 0 4px; font-size: 14px; }
+  .pickup-tabs {
+    display: flex; gap: 8px; overflow-x: auto; padding-bottom: 4px; margin-bottom: 12px;
+    scrollbar-width: none;
+  }
+  .pickup-tabs::-webkit-scrollbar { display: none; }
+  .ptab {
+    flex: 0 0 auto; text-decoration: none; font-size: 12px; font-weight: 800;
+    padding: 8px 13px; border-radius: 999px;
+    background: #e2e8f0; color: #334155;
+  }
+  .ptab.active {
+    background: linear-gradient(135deg, #0284c7, #4f46e5); color: #fff;
+    box-shadow: 0 4px 12px rgba(79, 70, 229, 0.35);
+  }
+  .rate-list { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 14px; }
+  .rate-pill {
+    font-size: 11px; font-weight: 700; padding: 5px 9px; border-radius: 999px;
+    background: var(--surface-soft); color: #1e3a8a; border: 1px solid #bfdbfe;
+  }
+  .spin-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .spin-btn {
+    width: 100%; border: none; border-radius: 18px; padding: 14px 12px;
+    font-size: 14px; font-weight: 900; cursor: pointer;
+    box-shadow: 0 6px 16px rgba(15, 23, 42, 0.2);
+  }
+  .spin-1 { background: linear-gradient(135deg, #38bdf8, #0284c7); color: #fff; }
+  .spin-11 { background: linear-gradient(135deg, #f59e0b, #ec4899); color: #fff; }
+  .box {
+    background: var(--surface-soft); border: 1px solid #dbeafe;
+    border-radius: 16px; padding: 13px; margin-bottom: 10px;
+  }
+  label { display: block; font-weight: 700; margin: 10px 0 5px; font-size: 13px; color: #334155; }
   input, select, textarea {
-    width: 100%; padding: 10px 12px; border-radius: 12px; border: 2px solid #93c5fd; background: #fff; font-size: 14px;
+    width: 100%; padding: 12px 13px; border-radius: 14px;
+    border: 1.5px solid #cbd5e1; background: #fff; font-size: 15px;
   }
   button, .btn {
-    background: linear-gradient(90deg, #38bdf8, #818cf8);
-    color: #050a18; border: none; border-radius: 999px; padding: 11px 18px;
-    font-weight: 900; cursor: pointer; text-decoration: none; display: inline-block; margin-top: 10px;
+    background: linear-gradient(135deg, #0284c7, #4f46e5);
+    color: #fff; border: none; border-radius: 14px; padding: 12px 16px;
+    font-weight: 800; font-size: 14px; cursor: pointer; text-decoration: none;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px; margin-top: 8px;
   }
-  .btn-sm { padding: 6px 12px; font-size: 12px; margin-top: 0; }
+  .btn-sm { padding: 7px 11px; font-size: 12px; border-radius: 10px; margin-top: 0; }
   .btn-danger {
-    background: #dc2626; color: #fff; border: none; border-radius: 999px;
-    padding: 6px 12px; font-size: 12px; font-weight: 900; cursor: pointer; margin-top: 0;
+    background: #ef4444; color: #fff; border: none; border-radius: 10px;
+    padding: 7px 11px; font-size: 12px; font-weight: 800; cursor: pointer; margin-top: 0;
   }
-  .msg { background: #fef08a; border: 2px solid #eab308; padding: 10px 14px; border-radius: 12px; font-weight: 800; margin-bottom: 12px; }
-  .box { background: #fff; border: 1px solid #cbd5e1; border-radius: 12px; padding: 10px; margin-bottom: 8px; }
+  .toast {
+    background: #fffbeb; color: #78350f; border: 1.5px solid #f59e0b;
+    border-radius: 18px; padding: 12px 14px; font-size: 13px; font-weight: 700;
+    margin-bottom: 12px; box-shadow: 0 8px 20px rgba(0, 0, 0, 0.16);
+  }
+  .bottom-nav {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 40;
+    background: rgba(11, 23, 54, 0.94); backdrop-filter: blur(16px);
+    border-top: 1px solid rgba(255, 255, 255, 0.14);
+    padding: 8px 10px calc(8px + env(safe-area-inset-bottom));
+  }
+  .bottom-inner {
+    max-width: 540px; margin: 0 auto;
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px;
+  }
+  .bnav-item {
+    text-decoration: none; color: #94a3b8; text-align: center;
+    font-size: 11px; font-weight: 800; padding: 7px 4px; border-radius: 12px;
+  }
+  .bnav-item.active { background: rgba(56, 189, 248, 0.22); color: #fff; }
+  .badge-new {
+    background: #f43f5e; color: #fff; font-size: 10px; font-weight: 900;
+    padding: 2px 7px; border-radius: 999px; margin-left: 6px;
+  }
 </style>
 <script>
 function bindFileToHidden(fileId, hiddenId) {
@@ -408,12 +493,13 @@ document.addEventListener("DOMContentLoaded", () => {
 """
 
 
-def page_shell(title, body, msg=""):
-    msg_html = f'<div class="msg">{msg}</div>' if msg else ""
+def page_shell(title, body, msg="", header_html=""):
+    msg_html = f'<div class="toast">{msg}</div>' if msg else ""
     return (
         f"<!doctype html><html lang='ja'><head><meta charset='utf-8'>"
-        f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
-        f"<title>{title}</title>{CSS}</head><body><div class='wrap'>{msg_html}{body}</div></body></html>"
+        f"<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'>"
+        f"<title>{title}</title>{CSS}</head><body>"
+        f"{header_html}<div class='wrap'>{msg_html}{body}</div></body></html>"
     )
 
 
@@ -430,9 +516,11 @@ def root():
     return page_shell(
         "ガチャ部屋（専用URL案内）",
         """
-        <div class="card" style="text-align:center;">
-          <h2>ログイン不要・専用URLガチャ</h2>
-          <p>このアプリはログイン不要です。管理者から発行された<strong>あなた専用URL</strong>（<code>/u/xxxxx</code>）からアクセスすると、その人だけのガチャ画面が開きます。</p>
+        <div class="card" style="text-align:center;margin-top:24px;">
+          <h2 style="margin:0 0 8px;">専用URLガチャ</h2>
+          <p style="color:#475569;font-size:14px;line-height:1.6;">
+            ログイン不要です。管理者から発行された<strong>あなた専用URL</strong>（<code>/u/xxxxx</code>）から開くと、専用のガチャ・交換所・プレゼントBOXが使えます。
+          </p>
           <a class="btn" href="/admin">管理者画面へ</a>
         </div>
         """,
@@ -458,7 +546,7 @@ def api_sync_points():
     for u in sb_get("users"):
         uname = (u.get("name") or "").strip()
         if uname in clean:
-            sb_patch("users", {"id": f"eq.{u['id']}"}, {"points": clean[uname]})
+            sb_patch("users", {"token": f"eq.{u.get('token')}"}, {"points": clean[uname]})
     persist_state_snapshot()
     return jsonify({"status": "ok", "count": len(clean), "known_users_count": len(known), "synced_at": DB["yoyo_sync"]["synced_at"]})
 
@@ -599,33 +687,49 @@ def user_home(token):
                 persist_state_snapshot()
                 msg = f"プレゼントを受け取りました（+{gift.get('points',0)}p / +{gift.get('tickets',0)}枚）。"
 
+    unread_gifts = sum(1 for g in DB["present_box"] if g["user_id"] == user["id"] and not g.get("claimed"))
+    gift_badge = f"<span class='badge-new'>{unread_gifts}</span>" if unread_gifts else ""
+
+    header_html = f"""
+    <div class="sticky-head">
+      <div class="head-inner">
+        <div class="brand-title">{user.get('name','')} さん</div>
+        <div class="wallet">
+          <span class="chip">{user.get('points',0)}p</span>
+          <span class="chip">🎫 {user.get('tickets',0)}</span>
+        </div>
+      </div>
+    </div>
+    """
+
+    bottom_nav = f"""
+    <nav class="bottom-nav">
+      <div class="bottom-inner">
+        <a class="bnav-item {'active' if tab=='gacha' else ''}" href="/u/{token}?tab=gacha">✨ ガチャ</a>
+        <a class="bnav-item {'active' if tab=='shop' else ''}" href="/u/{token}?tab=shop">🎁 交換所</a>
+        <a class="bnav-item {'active' if tab=='box' else ''}" href="/u/{token}?tab=box">📩 BOX{gift_badge}</a>
+        <a class="bnav-item {'active' if tab=='inv' else ''}" href="/u/{token}?tab=inv">📦 所持</a>
+      </div>
+    </nav>
+    """
+
     visible_pickups = [DB["pickups"][k] for k in ("perm_1", "perm_2", "limited") if is_pickup_active(DB["pickups"][k])]
     if not any(p["key"] == active_pickup for p in visible_pickups) and visible_pickups:
         active_pickup = visible_pickups[0]["key"]
 
-    topbar = f"""
-    <div class="topbar">
-      <div>{user.get('name','')} さんの専用ガチャ</div>
-      <div><span class="pill">{user.get('points',0)}p</span> <span class="pill">チケット {user.get('tickets',0)}枚</span></div>
-    </div>
-    <div class="card nav">
-      <a href="/u/{token}?tab=gacha">ガチャ</a>
-      <a href="/u/{token}?tab=shop">チケット交換所</a>
-      <a href="/u/{token}?tab=box">プレゼントBOX</a>
-      <a href="/u/{token}?tab=inv">獲得一覧</a>
-    </div>
-    """
-
     if tab == "shop":
         shop_cards = ""
         for p in DB["ticket_products"]:
-            img = f"<img src='{p['image']}' style='max-width:140px;border-radius:10px;display:block;margin-bottom:8px;'>" if p.get("image") else ""
+            img = f"<img src='{p['image']}' style='width:100%;max-height:180px;object-fit:cover;border-radius:12px;margin-bottom:10px;'>" if p.get("image") else ""
             shop_cards += f"""
             <form method="post" class="box">
               {img}
-              <strong>{p['title']}</strong>（必要チケット: {p['cost']}枚）
-              <div style="font-size:13px;color:#475569;">{p.get('description','')}</div>
-              <label>送付先媒体を選択</label>
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                <strong style="font-size:15px;">{p['title']}</strong>
+                <span class="rate-pill">🎫 {p['cost']}枚</span>
+              </div>
+              <div style="font-size:13px;color:#475569;margin-top:4px;">{p.get('description','')}</div>
+              <label>送付先媒体</label>
               <select name="platform">
                 <option value="X (Twitter) DM">X (Twitter) DM</option>
                 <option value="IRIAM">IRIAM</option>
@@ -637,10 +741,10 @@ def user_home(token):
               <input type="hidden" name="action" value="redeem">
               <input type="hidden" name="tab" value="shop">
               <input type="hidden" name="product_id" value="{p['id']}">
-              <button type="submit">この媒体で交換する</button>
+              <button type="submit" style="width:100%;">この媒体で交換する</button>
             </form>
             """
-        body = topbar + f"<div class='card'><h3>チケット交換所</h3>{shop_cards or '交換商品はありません。'}</div>"
+        body = f"<div class='card'><h3 style='margin:0 0 12px;'>チケット交換所</h3>{shop_cards or '交換商品はありません。'}</div>" + bottom_nav
 
     elif tab == "box":
         my_gifts = [g for g in DB["present_box"] if g["user_id"] == user["id"]]
@@ -651,64 +755,70 @@ def user_home(token):
                 f"<input type='hidden' name='tab' value='box'><input type='hidden' name='box_id' value='{g['id']}'>"
                 f"<button class='btn-sm' type='submit'>受け取る</button></form>"
                 if not g.get("claimed")
-                else "<span class='pill' style='background:#cbd5e1;color:#0f172a;'>受取済み</span>"
+                else "<span class='rate-pill' style='background:#e2e8f0;color:#475569;border:none;'>受取済み</span>"
             )
             box_html += f"""
             <div class="box">
-              <div style="font-size:12px;color:#64748b;">{g.get('created_at','')}</div>
-              <div style="font-weight:800;margin:4px 0;">{g.get('message','')}</div>
-              <div>ポイント: +{g.get('points',0)}p / チケット: +{g.get('tickets',0)}枚</div>
-              <div style="margin-top:6px;">{btn}</div>
+              <div style="font-size:11px;color:#64748b;">{g.get('created_at','')}</div>
+              <div style="font-weight:800;font-size:14px;margin:4px 0;">{g.get('message','')}</div>
+              <div style="font-size:13px;color:#1e3a8a;">+{g.get('points',0)}p / 🎫 +{g.get('tickets',0)}枚</div>
+              <div style="margin-top:8px;">{btn}</div>
             </div>
             """
-        body = topbar + f"<div class='card'><h3>プレゼントBOX</h3>{box_html or 'プレゼントはまだありません。'}</div>"
+        body = f"<div class='card'><h3 style='margin:0 0 12px;'>プレゼントBOX</h3>{box_html or 'プレゼントはまだありません。'}</div>" + bottom_nav
 
     elif tab == "inv":
         item_map = {it["id"]: it for it in DB["items"]}
         rows = [x for x in DB["inventory"] if x["user_id"] == user["id"]]
         inv_html = "".join(
-            [f"<div class='box'><strong>{item_map.get(x['item_id'],{}).get('name','景品')}</strong> × {x['count']}</div>" for x in rows]
+            [
+                f"<div class='box' style='display:flex;justify-content:space-between;align-items:center;'><strong>{item_map.get(x['item_id'],{}).get('name','景品')}</strong><span class='rate-pill'>× {x['count']}</span></div>"
+                for x in rows
+            ]
         ) or "<div class='box'>まだ獲得アイテムはありません。</div>"
-        body = topbar + f"<div class='card'><h3>獲得一覧</h3>{inv_html}</div>"
+        body = f"<div class='card'><h3 style='margin:0 0 12px;'>獲得一覧</h3>{inv_html}</div>" + bottom_nav
 
     else:
         tabs_html = "".join(
-            [f"<a class='btn btn-sm' href='/u/{token}?tab=gacha&pickup={p['key']}'>{p['title']}</a> " for p in visible_pickups]
+            [
+                f"<a class='ptab {'active' if p['key']==active_pickup else ''}' href='/u/{token}?tab=gacha&pickup={p['key']}'>{p['title']}</a>"
+                for p in visible_pickups
+            ]
         )
         cur_p = DB["pickups"].get(active_pickup) or (visible_pickups[0] if visible_pickups else None)
         if not cur_p:
-            body = topbar + "<div class='card'>現在開催中のピックアップはありません。</div>"
+            body = "<div class='card'>現在開催中のピックアップはありません。</div>" + bottom_nav
         else:
-            img_html = (
-                f"<img src='{cur_p['image']}' style='max-width:100%;max-height:240px;border-radius:14px;display:block;margin:10px auto;'>"
-                if cur_p.get("image")
-                else ""
-            )
+            img_html = f"<img src='{cur_p['image']}' alt='pickup'>" if cur_p.get("image") else ""
             pool = [it for it in DB["items"] if it.get("pickup_key") == cur_p["key"]]
             total_w = sum(max(0.0, float(it.get("weight") or 0.0)) for it in pool) or 1.0
             pool_html = "".join(
                 [
-                    f"<span class='pill' style='background:#dbeafe;color:#0f172a;margin:2px;'>{it['name']} ({it['rarity']} / {float(it['weight'])/total_w*100:.2f}%)</span>"
+                    f"<span class='rate-pill'>{it['name']} · {it['rarity']} ({float(it['weight'])/total_w*100:.2f}%)</span>"
                     for it in pool
                 ]
             )
-            body = topbar + f"""
-            <div class="card" style="text-align:center;">
-              <div style="margin-bottom:8px;">{tabs_html}</div>
-              <h3>{cur_p['title']}</h3>
-              <div style="font-size:12px;color:#475569;">期間: {cur_p.get('start_at') or '常時'} 〜 {cur_p.get('end_at') or '未設定'}</div>
-              {img_html}
-              <div style="margin:10px 0;">{pool_html}</div>
-              <form method="post">
+            body = f"""
+            <div class="pickup-tabs">{tabs_html}</div>
+            <div class="card">
+              <div class="banner">
+                <div style="font-size:11px;opacity:0.9;">{'LIMITED PICK UP' if cur_p.get('kind')=='limited' else 'PERMANENT PICK UP'}</div>
+                <div style="font-size:18px;font-weight:900;margin-top:2px;">{cur_p['title']}</div>
+                <div style="font-size:11px;opacity:0.85;margin-top:4px;">期間: {cur_p.get('start_at') or '常時'} 〜 {cur_p.get('end_at') or '未設定'}</div>
+                {img_html}
+              </div>
+              <div style="font-size:12px;font-weight:800;color:#475569;">排出ラインナップ</div>
+              <div class="rate-list">{pool_html}</div>
+              <form method="post" class="spin-row">
                 <input type="hidden" name="action" value="spin">
                 <input type="hidden" name="pickup_key" value="{cur_p['key']}">
-                <button type="submit" name="count" value="1">1回まわす（100p）</button>
-                <button type="submit" name="count" value="11">11回まわす（1000p）</button>
+                <button class="spin-btn spin-1" type="submit" name="count" value="1">1回まわす<br><span style="font-size:11px;opacity:0.92;">100p</span></button>
+                <button class="spin-btn spin-11" type="submit" name="count" value="11">11連まわす<br><span style="font-size:11px;opacity:0.92;">1000p</span></button>
               </form>
             </div>
-            """
+            """ + bottom_nav
 
-    return page_shell("ガチャ部屋", body, msg=msg)
+    return page_shell("ガチャ部屋", body, msg=msg, header_html=header_html)
 
 
 @app.route("/admin/login", methods=["GET", "POST"])
@@ -722,12 +832,12 @@ def admin_login():
     return page_shell(
         "管理者ログイン",
         """
-        <div class="card">
-          <h3>管理者ログイン</h3>
+        <div class="card" style="margin-top:24px;">
+          <h3 style="margin:0 0 8px;">管理者ログイン</h3>
           <form method="post">
             <label>パスワード</label>
             <input type="password" name="password">
-            <button type="submit">ログイン</button>
+            <button type="submit" style="width:100%;">ログイン</button>
           </form>
         </div>
         """,
@@ -896,14 +1006,17 @@ def admin_page():
     user_list = "".join(
         [
             f"""
-            <div class='box' style='display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;'>
-              <div>
-                <strong>{u.get('name','')}</strong> ({u.get('points',0)}p / {u.get('tickets',0)}枚)<br>
+            <div class='box'>
+              <div style='display:flex;justify-content:space-between;align-items:center;gap:8px;'>
+                <strong>{u.get('name','')}</strong>
+                <span class='rate-pill'>{u.get('points',0)}p / 🎫 {u.get('tickets',0)}</span>
+              </div>
+              <div style='margin:6px 0;word-break:break-all;font-size:12px;'>
                 <a href='/u/{u.get('token','')}' target='_blank'>{base_url}/u/{u.get('token','')}</a>
               </div>
               <div style='display:flex;gap:6px;'>
-                <button type='button' class='btn-sm' onclick="copyText('{base_url}/u/{u.get('token','')}')">コピー</button>
-                <form method='post' style='margin:0;'>
+                <button type='button' class='btn-sm' onclick="copyText('{base_url}/u/{u.get('token','')}')">URLコピー</button>
+                <form method='post' style='margin:0;' onsubmit="return confirm('この専用URLを削除しますか？');">
                   <input type='hidden' name='section' value='delete_user'>
                   <input type='hidden' name='user_id' value='{u.get('id')}'>
                   <input type='hidden' name='token' value='{u.get('token','')}'>
@@ -923,14 +1036,14 @@ def admin_page():
         <form method="post" class="box">
           <input type="hidden" name="section" value="save_pickup">
           <input type="hidden" name="pickup_key" value="{k}">
-          <strong>{p['title']}</strong> ({'期間限定' if p['kind']=='limited' else '恒常'})
+          <strong>{p['title']}</strong> <span class="rate-pill">{'期間限定' if p['kind']=='limited' else '恒常'}</span>
           <label>タイトル</label><input type="text" name="title" value="{p['title']}">
           <label>開始日時</label><input type="datetime-local" name="start_at" value="{p.get('start_at','')}">
           <label>終了日時</label><input type="datetime-local" name="end_at" value="{p.get('end_at','')}">
           <label>ピックアップ画像（ファイル選択）</label>
           <input id="img_file_{k}" type="file" accept="image/*">
           <input id="img_hidden_{k}" type="hidden" name="image" value="">
-          <button type="submit">この枠を保存</button>
+          <button type="submit" style="width:100%;">この枠を保存</button>
         </form>
         """
 
@@ -938,11 +1051,11 @@ def admin_page():
     item_rows = "".join(
         [
             f"""
-            <div class='box' style='display:flex;justify-content:space-between;align-items:center;gap:8px;'>
-              <span>[{it['pickup_key']}] <strong>{it['name']}</strong> ({it['rarity']} / チケット+{it.get('ticket_grant',0)} / 実効 {float(it['weight'])/max(0.0001, totals.get(it['pickup_key'], 1.0))*100:.2f}%)</span>
-              <div style='display:flex;align-items:center;gap:6px;'>
-                <input type='number' step='0.01' min='0.01' name='weight_{it['id']}' value='{it['weight']}' style='width:96px;'>
-                <button type='submit' form='del_item_{it['id']}' class='btn-danger'>削除</button>
+            <div class='box'>
+              <div style='font-size:13px;'><strong>[{it['pickup_key']}] {it['name']}</strong> ({it['rarity']} / 🎫+{it.get('ticket_grant',0)} / 実効 {float(it['weight'])/max(0.0001, totals.get(it['pickup_key'], 1.0))*100:.2f}%)</div>
+              <div style='display:flex;align-items:center;gap:8px;margin-top:8px;'>
+                <input type='number' step='0.01' min='0.01' name='weight_{it['id']}' value='{it['weight']}' style='max-width:120px;'>
+                <button type='submit' form='del_item_{it['id']}' class='btn-danger' onclick="return confirm('この景品を削除しますか？');">削除</button>
               </div>
             </div>
             """
@@ -957,23 +1070,33 @@ def admin_page():
         ]
     )
 
+    pending_cnt = sum(1 for d in DB["yoyo_sync"]["pending_deductions"] if not d.get("acked"))
     pending_html = "".join(
         [
-            f"<div class='box'>{d['username']}: -{d['points_used']}p ({d['reason']}) [{'反映済' if d.get('acked') else 'ヨヨ反映待ち'}]</div>"
+            f"<div class='box' style='font-size:12px;'>{d['username']}: -{d['points_used']}p ({d['reason']}) · <strong>{'反映済' if d.get('acked') else 'ヨヨ反映待ち'}</strong></div>"
             for d in reversed(DB["yoyo_sync"]["pending_deductions"][-10:])
         ]
     ) or "<div class='box'>未反映の消費ポイントはありません。</div>"
 
     red_html = "".join(
         [
-            f"<div class='box'>{r['created_at']} / <strong>{r['user_name']}</strong> → {r['product_title']}（媒体: {r['platform']} / {r['contact_info']}）</div>"
+            f"<div class='box' style='font-size:12px;'>{r['created_at']} / <strong>{r['user_name']}</strong> → {r['product_title']}（{r['platform']} / {r['contact_info']}）</div>"
             for r in reversed(DB["redemptions"][-10:])
         ]
     ) or "<div class='box'>交換履歴はありません。</div>"
 
+    header_html = """
+    <div class="sticky-head">
+      <div class="head-inner">
+        <div class="brand-title">管理者ダッシュボード</div>
+        <span class="chip">ADMIN</span>
+      </div>
+    </div>
+    """
+
     body = f"""
     <div class="card">
-      <h3>1. 専用ガチャURL発行（ログイン不要）</h3>
+      <h3 style="margin:0 0 8px;">1. 専用ガチャURL発行</h3>
       <form method="post">
         <input type="hidden" name="section" value="create_user">
         <label>ヨヨに登録された名前から選択</label>
@@ -985,19 +1108,19 @@ def admin_page():
         <input type="text" name="name" placeholder="選択しない場合のみ入力">
         <label>初期ポイント（ヨヨ未同期時のフォールバック）</label>
         <input type="number" name="points" value="1000">
-        <button type="submit">専用URLを発行</button>
+        <button type="submit" style="width:100%;">専用URLを発行</button>
       </form>
-      <div style="margin-top:10px;">{user_list}</div>
+      <div style="margin-top:12px;">{user_list}</div>
     </div>
 
     <div class="card">
-      <h3>2. ヨヨ消費ポイント反映キュー</h3>
-      <div style="font-size:12px;margin-bottom:6px;">最終同期: {DB['yoyo_sync'].get('synced_at') or '未同期'}</div>
+      <h3 style="margin:0 0 6px;">2. ヨヨ消費ポイント反映キュー <span class="rate-pill">未反映 {pending_cnt}件</span></h3>
+      <div style="font-size:12px;color:#64748b;margin-bottom:8px;">最終同期: {DB['yoyo_sync'].get('synced_at') or '未同期'}</div>
       {pending_html}
     </div>
 
     <div class="card">
-      <h3>3. ピックアップ設定（恒常2・期間限定1 / 画像はファイル選択）</h3>
+      <h3 style="margin:0 0 8px;">3. ピックアップ設定（恒常2・期間限定1）</h3>
       {pickup_forms}
       <form method="post" class="box">
         <input type="hidden" name="section" value="add_item">
@@ -1011,44 +1134,45 @@ def admin_page():
         <label>景品名</label><input type="text" name="name">
         <label>レアリティ</label><input type="text" name="rarity" value="R">
         <label>排出重み（小数可・例: 0.33）</label><input type="number" step="0.01" min="0.01" name="weight" value="10">
-        <label>獲得チケット数（0ならグッズ扱い）</label><input type="number" name="ticket_grant" value="0">
+        <label>獲得チケット数</label><input type="number" name="ticket_grant" value="0">
         <label>景品画像（ファイル選択）</label>
         <input id="item_img_file" type="file" accept="image/*">
         <input id="item_img_hidden" type="hidden" name="image" value="">
-        <button type="submit">景品を追加</button>
+        <button type="submit" style="width:100%;">景品を追加</button>
       </form>
       <form method="post" class="box">
         <input type="hidden" name="section" value="update_weights">
-        <strong>景品一覧・排出重み（小数可）一括更新・削除</strong>
-        {item_rows}
-        <button type="submit">確率を保存</button>
+        <strong>景品一覧・排出重み一括更新</strong>
+        <div style="margin-top:8px;">{item_rows}</div>
+        <button type="submit" style="width:100%;">確率を保存</button>
       </form>
       {delete_item_forms}
     </div>
 
     <div class="card">
-      <h3>4. チケット交換所 商品登録 & Gmail通知先</h3>
+      <h3 style="margin:0 0 8px;">4. チケット交換所 & Gmail通知</h3>
       <form method="post" class="box">
         <input type="hidden" name="section" value="save_gmail">
         <label>通知先Gmailアドレス</label>
         <input type="text" name="admin_gmail" value="{DB['settings'].get('admin_gmail','')}">
-        <button type="submit">通知先を保存</button>
+        <button type="submit" style="width:100%;">通知先を保存</button>
       </form>
       <form method="post" class="box">
         <input type="hidden" name="section" value="add_product">
+        <strong>商品登録</strong>
         <label>商品名</label><input type="text" name="title">
         <label>必要チケット枚数</label><input type="number" name="cost" value="3">
         <label>説明</label><input type="text" name="description">
         <label>商品画像（ファイル選択）</label>
         <input id="prod_img_file" type="file" accept="image/*">
         <input id="prod_img_hidden" type="hidden" name="image" value="">
-        <button type="submit">商品を登録</button>
+        <button type="submit" style="width:100%;">商品を登録</button>
       </form>
-      <div><strong>最近の交換履歴</strong>{red_html}</div>
+      <div style="margin-top:10px;"><strong style="font-size:13px;">最近の交換履歴</strong>{red_html}</div>
     </div>
 
     <div class="card">
-      <h3>5. プレゼントBOX送信</h3>
+      <h3 style="margin:0 0 8px;">5. プレゼントBOX送信</h3>
       <form method="post">
         <input type="hidden" name="section" value="send_present">
         <label>送信先ユーザー</label>
@@ -1056,11 +1180,11 @@ def admin_page():
         <label>メッセージ</label><input type="text" name="message" placeholder="いつも応援ありがとう！">
         <label>プレゼントポイント</label><input type="number" name="points" value="0">
         <label>プレゼントチケット枚数</label><input type="number" name="tickets" value="0">
-        <button type="submit">プレゼントBOXへ送る</button>
+        <button type="submit" style="width:100%;">プレゼントBOXへ送る</button>
       </form>
     </div>
     """
-    return page_shell("管理者画面", body, msg=msg)
+    return page_shell("管理者画面", body, msg=msg, header_html=header_html)
 
 
 @app.route("/health")
