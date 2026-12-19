@@ -8,7 +8,7 @@ from email.mime.text import MIMEText
 from functools import wraps
 
 import requests
-from flask import Flask, jsonify, redirect, render_template_string, request, session, url_for
+from flask import Flask, jsonify, redirect, request, session, url_for
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "yoyo-gatya-v2-secret-key")
@@ -22,7 +22,7 @@ GMAIL_SENDER = os.environ.get("GMAIL_SENDER", "")
 GMAIL_APP_PASSWORD = os.environ.get("GMAIL_APP_PASSWORD", "")
 
 DB = {
-    "users": [],  # {id, name, token, points, tickets, created_at}
+    "users": [],
     "pickups": {
         "perm_1": {"key": "perm_1", "kind": "permanent", "title": "恒常 Pick UP 1", "start_at": "", "end_at": "", "image": ""},
         "perm_2": {"key": "perm_2", "kind": "permanent", "title": "恒常 Pick UP 2", "start_at": "", "end_at": "", "image": ""},
@@ -37,16 +37,16 @@ DB = {
         {"id": 6, "pickup_key": "limited", "name": "イベント限定タペストリー", "rarity": "UR", "weight": 20, "ticket_grant": 1, "image": ""},
         {"id": 7, "pickup_key": "limited", "name": "ミニカード", "rarity": "R", "weight": 80, "ticket_grant": 0, "image": ""},
     ],
-    "inventory": [],  # {id, user_id, item_id, count, obtained_at}
+    "inventory": [],
     "ticket_products": [
         {"id": 1, "title": "直筆サイン入りチェキ風カード", "cost": 3, "description": "ご希望の媒体でご案内します。", "image": ""},
     ],
-    "redemptions": [],  # {id, user_id, user_name, product_title, cost, platform, contact_info, created_at}
-    "present_box": [],  # {id, user_id, message, points, tickets, claimed, created_at}
+    "redemptions": [],
+    "present_box": [],
     "yoyo_sync": {
         "user_points": {},
         "synced_at": "",
-        "pending_deductions": [],  # [{id, username, points_used, reason, acked, created_at}]
+        "pending_deductions": [],
     },
     "settings": {"admin_gmail": ""},
 }
@@ -65,16 +65,34 @@ def sb_headers():
     }
 
 
+def normalize_user(u):
+    row = dict(u or {})
+    row.setdefault("name", "")
+    row.setdefault("token", "")
+    row["points"] = int(row.get("points") or 0)
+    row["tickets"] = int(row.get("tickets") or 0)
+    return row
+
+
 def sb_get(table, params=None):
-    if not has_supabase():
-        return list(DB.get(table, []))
-    try:
-        r = requests.get(f"{SUPABASE_URL}/rest/v1/{table}", headers=sb_headers(), params=params or {}, timeout=12)
-        if r.status_code < 400:
-            return r.json()
-    except Exception:
-        pass
-    return list(DB.get(table, []))
+    rows = list(DB.get(table, []))
+    if has_supabase():
+        try:
+            r = requests.get(
+                f"{SUPABASE_URL}/rest/v1/{table}",
+                headers=sb_headers(),
+                params=params or {},
+                timeout=12,
+            )
+            if r.status_code < 400:
+                data = r.json()
+                if isinstance(data, list):
+                    rows = data
+        except Exception:
+            pass
+    if table == "users":
+        return [normalize_user(u) for u in rows]
+    return rows
 
 
 def sb_insert(table, payload):
@@ -86,25 +104,56 @@ def sb_insert(table, payload):
     if "created_at" not in rec:
         rec["created_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     rows.append(rec)
+
     if has_supabase():
         try:
-            r = requests.post(f"{SUPABASE_URL}/rest/v1/{table}", headers=sb_headers(), json=payload, timeout=12)
+            r = requests.post(
+                f"{SUPABASE_URL}/rest/v1/{table}",
+                headers=sb_headers(),
+                json=payload,
+                timeout=12,
+            )
             if r.status_code < 400 and isinstance(r.json(), list) and r.json():
-                return r.json()[0]
+                inserted = dict(r.json()[0])
+                inserted.setdefault("tickets", int(payload.get("tickets", 0)))
+                inserted.setdefault("points", int(payload.get("points", 0)))
+                rows[-1] = inserted
+                return inserted
         except Exception:
             pass
-    return rec
+    return normalize_user(rec) if table == "users" else rec
 
 
 def sb_patch(table, filters, payload):
     rows = DB.get(table, [])
     for r in rows:
-        ok = all(str(r.get(k)) == str(v[3:] if str(v).startswith("eq.") else v) for k, v in filters.items())
+        ok = all(
+            str(r.get(k)) == str(v[3:] if str(v).startswith("eq.") else v)
+            for k, v in filters.items()
+        )
         if ok:
             r.update(payload)
+
     if has_supabase():
         try:
-            requests.patch(f"{SUPABASE_URL}/rest/v1/{table}", headers=sb_headers(), params=filters, json=payload, timeout=12)
+            r = requests.patch(
+                f"{SUPABASE_URL}/rest/v1/{table}",
+                headers=sb_headers(),
+                params=filters,
+                json=payload,
+                timeout=12,
+            )
+            # tickets列が未作成で400になった場合は残りの列で再試行
+            if r.status_code >= 400 and "tickets" in payload:
+                fallback = {k: v for k, v in payload.items() if k != "tickets"}
+                if fallback:
+                    requests.patch(
+                        f"{SUPABASE_URL}/rest/v1/{table}",
+                        headers=sb_headers(),
+                        params=filters,
+                        json=fallback,
+                        timeout=12,
+                    )
         except Exception:
             pass
 
@@ -121,7 +170,7 @@ def persist_state_snapshot():
         "yoyo_sync": DB["yoyo_sync"],
         "settings": DB["settings"],
     }
-    payload = {"key": "yoyo_gatya_v2_state", "value": json.dumps(snap, ensure_ascii=False)}
+    serialized = json.dumps(snap, ensure_ascii=False)
     try:
         existing = requests.get(
             f"{SUPABASE_URL}/rest/v1/app_settings",
@@ -134,11 +183,16 @@ def persist_state_snapshot():
                 f"{SUPABASE_URL}/rest/v1/app_settings",
                 headers=sb_headers(),
                 params={"key": "eq.yoyo_gatya_v2_state"},
-                json={"value": payload["value"]},
+                json={"value": serialized},
                 timeout=10,
             )
         else:
-            requests.post(f"{SUPABASE_URL}/rest/v1/app_settings", headers=sb_headers(), json=payload, timeout=10)
+            requests.post(
+                f"{SUPABASE_URL}/rest/v1/app_settings",
+                headers=sb_headers(),
+                json={"key": "yoyo_gatya_v2_state", "value": serialized},
+                timeout=10,
+            )
     except Exception:
         pass
 
@@ -191,7 +245,7 @@ def is_pickup_active(p):
 def find_user_by_token(token):
     for u in sb_get("users"):
         if u.get("token") == token:
-            return u
+            return normalize_user(u)
     return None
 
 
@@ -270,7 +324,6 @@ CSS = """
   }
   .btn-sm { padding: 6px 12px; font-size: 12px; margin-top: 0; }
   .msg { background: #fef08a; border: 2px solid #eab308; padding: 10px 14px; border-radius: 12px; font-weight: 800; margin-bottom: 12px; }
-  .grid3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }
   .box { background: #fff; border: 1px solid #cbd5e1; border-radius: 12px; padding: 10px; margin-bottom: 8px; }
 </style>
 <script>
@@ -297,7 +350,11 @@ document.addEventListener("DOMContentLoaded", () => {
 
 def page_shell(title, body, msg=""):
     msg_html = f'<div class="msg">{msg}</div>' if msg else ""
-    return f"<!doctype html><html lang='ja'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>{title}</title>{CSS}</head><body><div class='wrap'>{msg_html}{body}</div></body></html>"
+    return (
+        f"<!doctype html><html lang='ja'><head><meta charset='utf-8'>"
+        f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<title>{title}</title>{CSS}</head><body><div class='wrap'>{msg_html}{body}</div></body></html>"
+    )
 
 
 @app.route("/")
@@ -388,7 +445,6 @@ def user_home(token):
                         new_pts = cur_pts - cost
                         sb_patch("users", {"id": f"eq.{user['id']}"}, {"points": new_pts})
                         user["points"] = new_pts
-                        # ヨヨ側へ消費ポイントを反映するキューに追加
                         DB["yoyo_sync"]["pending_deductions"].append(
                             {
                                 "id": secrets.token_hex(6),
@@ -407,7 +463,10 @@ def user_home(token):
                             results.append(chosen["name"])
                             t_grant = int(chosen.get("ticket_grant", 0))
                             granted_tickets += t_grant
-                            inv = next((x for x in DB["inventory"] if x["user_id"] == user["id"] and x["item_id"] == chosen["id"]), None)
+                            inv = next(
+                                (x for x in DB["inventory"] if x["user_id"] == user["id"] and x["item_id"] == chosen["id"]),
+                                None,
+                            )
                             if inv:
                                 inv["count"] = int(inv["count"]) + 1
                             else:
@@ -439,20 +498,24 @@ def user_home(token):
                 else:
                     user["tickets"] = int(user.get("tickets", 0)) - cost
                     sb_patch("users", {"id": f"eq.{user['id']}"}, {"tickets": user["tickets"]})
-                    rec = {
-                        "id": len(DB["redemptions"]) + 1,
-                        "user_id": user["id"],
-                        "user_name": user["name"],
-                        "product_title": prod["title"],
-                        "cost": cost,
-                        "platform": platform,
-                        "contact_info": contact_info,
-                        "created_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    }
-                    DB["redemptions"].append(rec)
+                    DB["redemptions"].append(
+                        {
+                            "id": len(DB["redemptions"]) + 1,
+                            "user_id": user["id"],
+                            "user_name": user["name"],
+                            "product_title": prod["title"],
+                            "cost": cost,
+                            "platform": platform,
+                            "contact_info": contact_info,
+                            "created_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        }
+                    )
                     persist_state_snapshot()
                     mailed = send_gmail_redemption(user, prod, platform, contact_info)
-                    msg = f"「{prod['title']}」を交換しました（送付媒体: {platform}）。" + ("管理者へGmail通知済み。" if mailed else "（Gmail環境変数未設定のため画面記録のみ）")
+                    msg = (
+                        f"「{prod['title']}」を交換しました（送付媒体: {platform}）。"
+                        + ("管理者へGmail通知済み。" if mailed else "（Gmail環境変数未設定のため画面記録のみ）")
+                    )
 
         elif action == "claim_present":
             tab = "box"
@@ -472,7 +535,7 @@ def user_home(token):
 
     topbar = f"""
     <div class="topbar">
-      <div>{user['name']} さんの専用ガチャ</div>
+      <div>{user.get('name','')} さんの専用ガチャ</div>
       <div><span class="pill">{user.get('points',0)}p</span> <span class="pill">チケット {user.get('tickets',0)}枚</span></div>
     </div>
     <div class="card nav">
@@ -514,7 +577,9 @@ def user_home(token):
         box_html = ""
         for g in reversed(my_gifts):
             btn = (
-                f"<form method='post' style='margin:0;'><input type='hidden' name='action' value='claim_present'><input type='hidden' name='tab' value='box'><input type='hidden' name='box_id' value='{g['id']}'><button class='btn-sm' type='submit'>受け取る</button></form>"
+                f"<form method='post' style='margin:0;'><input type='hidden' name='action' value='claim_present'>"
+                f"<input type='hidden' name='tab' value='box'><input type='hidden' name='box_id' value='{g['id']}'>"
+                f"<button class='btn-sm' type='submit'>受け取る</button></form>"
                 if not g.get("claimed")
                 else "<span class='pill' style='background:#cbd5e1;color:#0f172a;'>受取済み</span>"
             )
@@ -544,7 +609,11 @@ def user_home(token):
         if not cur_p:
             body = topbar + "<div class='card'>現在開催中のピックアップはありません。</div>"
         else:
-            img_html = f"<img src='{cur_p['image']}' style='max-width:100%;max-height:240px;border-radius:14px;display:block;margin:10px auto;'>" if cur_p.get("image") else ""
+            img_html = (
+                f"<img src='{cur_p['image']}' style='max-width:100%;max-height:240px;border-radius:14px;display:block;margin:10px auto;'>"
+                if cur_p.get("image")
+                else ""
+            )
             pool = [it for it in DB["items"] if it.get("pickup_key") == cur_p["key"]]
             pool_html = "".join(
                 [f"<span class='pill' style='background:#dbeafe;color:#0f172a;margin:2px;'>{it['name']} ({it['rarity']} / 重み{it['weight']})</span>" for it in pool]
@@ -605,7 +674,7 @@ def admin_page():
                 tok = secrets.token_urlsafe(8)
                 u = sb_insert("users", {"name": name, "token": tok, "points": yoyo_pts, "tickets": 0})
                 persist_state_snapshot()
-                msg = f"{name} さんの専用URLを発行しました: /u/{u['token']}"
+                msg = f"{name} さんの専用URLを発行しました: /u/{u.get('token', tok)}"
 
         elif sec == "save_pickup":
             k = request.form.get("pickup_key")
@@ -689,9 +758,17 @@ def admin_page():
             msg = "通知先Gmailを保存しました。"
 
     users = sb_get("users")
-    user_opts = "".join([f"<option value='{u['id']}'>{u['name']} ({u['points']}p / {u['tickets']}枚)</option>" for u in users])
+    user_opts = "".join(
+        [
+            f"<option value='{u.get('id')}'>{u.get('name','')} ({u.get('points',0)}p / {u.get('tickets',0)}枚)</option>"
+            for u in users
+        ]
+    )
     user_list = "".join(
-        [f"<div class='box'><strong>{u['name']}</strong> — <code>/u/{u['token']}</code> ({u['points']}p / {u['tickets']}枚)</div>" for u in users]
+        [
+            f"<div class='box'><strong>{u.get('name','')}</strong> — <code>/u/{u.get('token','')}</code> ({u.get('points',0)}p / {u.get('tickets',0)}枚)</div>"
+            for u in users
+        ]
     ) or "<div class='box'>未発行</div>"
 
     pickup_forms = ""
@@ -720,11 +797,17 @@ def admin_page():
     )
 
     pending_html = "".join(
-        [f"<div class='box'>{d['username']}: -{d['points_used']}p ({d['reason']}) [{'反映済' if d.get('acked') else 'ヨヨ反映待ち'}]</div>" for d in reversed(DB["yoyo_sync"]["pending_deductions"][-10:])]
+        [
+            f"<div class='box'>{d['username']}: -{d['points_used']}p ({d['reason']}) [{'反映済' if d.get('acked') else 'ヨヨ反映待ち'}]</div>"
+            for d in reversed(DB["yoyo_sync"]["pending_deductions"][-10:])
+        ]
     ) or "<div class='box'>未反映の消費ポイントはありません。</div>"
 
     red_html = "".join(
-        [f"<div class='box'>{r['created_at']} / <strong>{r['user_name']}</strong> → {r['product_title']}（媒体: {r['platform']} / {r['contact_info']}）</div>" for r in reversed(DB["redemptions"][-10:])]
+        [
+            f"<div class='box'>{r['created_at']} / <strong>{r['user_name']}</strong> → {r['product_title']}（媒体: {r['platform']} / {r['contact_info']}）</div>"
+            for r in reversed(DB["redemptions"][-10:])
+        ]
     ) or "<div class='box'>交換履歴はありません。</div>"
 
     body = f"""
