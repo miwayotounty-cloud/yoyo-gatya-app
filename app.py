@@ -22,6 +22,8 @@ SYNC_TOKEN = os.environ.get("SYNC_TOKEN", "yoyo-sync-secret-2026")
 
 GMAIL_SENDER = os.environ.get("GMAIL_SENDER", "")
 GMAIL_APP_PASSWORD = os.environ.get("GMAIL_APP_PASSWORD", "")
+GAS_NOTIFY_URL = os.environ.get("GAS_NOTIFY_URL", "").strip()
+GAS_NOTIFY_TOKEN = os.environ.get("GAS_NOTIFY_TOKEN", "yoyo-gas-notify-2026").strip()
 
 DUP_RARITIES = ("R", "S", "SR", "UR")
 DEFAULT_DUP_RATES = {"R": 0, "S": 1, "SR": 2, "UR": 3}
@@ -365,12 +367,35 @@ def mime_to_ext(mime: str) -> str:
 def send_gmail_redemption(user_obj, product):
     admin_gmail = (DB["settings"].get("admin_gmail") or "").strip()
     recipient = admin_gmail or GMAIL_SENDER
+
+    if GAS_NOTIFY_URL:
+        payload = {
+            "token": GAS_NOTIFY_TOKEN,
+            "recipient": recipient,
+            "user_name": user_obj.get("name", ""),
+            "user_token": user_obj.get("token", ""),
+            "product_title": product.get("title", ""),
+            "cost": int(product.get("cost", 0)),
+        }
+        try:
+            r = requests.post(GAS_NOTIFY_URL, json=payload, timeout=15)
+            data = r.json() if r.content else {}
+            if r.status_code < 400 and data.get("ok"):
+                print(f"[GAS通知成功] to={recipient} / product={product.get('title')}")
+                return True
+            print(f"[GAS通知エラー] status={r.status_code} body={data}")
+            return False
+        except Exception as e:
+            print(f"[GAS通知例外] {e}")
+            return False
+
     if not recipient or not GMAIL_SENDER or not GMAIL_APP_PASSWORD:
         print(
-            f"[Gmail通知スキップ] recipient={bool(recipient)}, "
-            f"sender={bool(GMAIL_SENDER)}, app_pass={bool(GMAIL_APP_PASSWORD)}"
+            f"[Gmail通知スキップ] GAS_NOTIFY_URL未設定 / "
+            f"recipient={bool(recipient)}, sender={bool(GMAIL_SENDER)}, app_pass={bool(GMAIL_APP_PASSWORD)}"
         )
         return False
+
     body = (
         f"チケット交換が発生しました。\n\n"
         f"ユーザー名: {user_obj.get('name')}\n"
