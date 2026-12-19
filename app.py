@@ -44,6 +44,7 @@ DB = {
     "redemptions": [],
     "present_box": [],
     "yoyo_sync": {
+        "known_users": [],
         "user_points": {},
         "synced_at": "",
         "pending_deductions": [],
@@ -143,7 +144,6 @@ def sb_patch(table, filters, payload):
                 json=payload,
                 timeout=12,
             )
-            # tickets列が未作成で400になった場合は残りの列で再試行
             if r.status_code >= 400 and "tickets" in payload:
                 fallback = {k: v for k, v in payload.items() if k != "tickets"}
                 if fallback:
@@ -154,6 +154,30 @@ def sb_patch(table, filters, payload):
                         json=fallback,
                         timeout=12,
                     )
+        except Exception:
+            pass
+
+
+def sb_delete(table, filters):
+    rows = DB.get(table, [])
+    kept = []
+    for r in rows:
+        matched = all(
+            str(r.get(k)) == str(v[3:] if str(v).startswith("eq.") else v)
+            for k, v in filters.items()
+        )
+        if not matched:
+            kept.append(r)
+    DB[table] = kept
+
+    if has_supabase():
+        try:
+            requests.delete(
+                f"{SUPABASE_URL}/rest/v1/{table}",
+                headers=sb_headers(),
+                params=filters,
+                timeout=12,
+            )
         except Exception:
             pass
 
@@ -212,6 +236,7 @@ def load_state_snapshot():
             for k in ("pickups", "items", "ticket_products", "present_box", "redemptions", "yoyo_sync", "settings"):
                 if k in snap:
                     DB[k] = snap[k]
+            DB["yoyo_sync"].setdefault("known_users", [])
     except Exception:
         pass
 
@@ -323,6 +348,10 @@ CSS = """
     font-weight: 900; cursor: pointer; text-decoration: none; display: inline-block; margin-top: 10px;
   }
   .btn-sm { padding: 6px 12px; font-size: 12px; margin-top: 0; }
+  .btn-danger {
+    background: #dc2626; color: #fff; border: none; border-radius: 999px;
+    padding: 6px 12px; font-size: 12px; font-weight: 900; cursor: pointer; margin-top: 0;
+  }
   .msg { background: #fef08a; border: 2px solid #eab308; padding: 10px 14px; border-radius: 12px; font-weight: 800; margin-bottom: 12px; }
   .box { background: #fff; border: 1px solid #cbd5e1; border-radius: 12px; padding: 10px; margin-bottom: 8px; }
 </style>
@@ -383,6 +412,8 @@ def api_sync_points():
             clean[str(name)] = max(0, int(val))
         except Exception:
             clean[str(name)] = 0
+    known = list(dict.fromkeys([str(x) for x in (data.get("known_users") or []) if str(x).strip()] + list(clean.keys())))
+    DB["yoyo_sync"]["known_users"] = known
     DB["yoyo_sync"]["user_points"] = clean
     DB["yoyo_sync"]["synced_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     for u in sb_get("users"):
@@ -390,7 +421,7 @@ def api_sync_points():
         if uname in clean:
             sb_patch("users", {"id": f"eq.{u['id']}"}, {"points": clean[uname]})
     persist_state_snapshot()
-    return jsonify({"status": "ok", "count": len(clean), "synced_at": DB["yoyo_sync"]["synced_at"]})
+    return jsonify({"status": "ok", "count": len(clean), "known_users_count": len(known), "synced_at": DB["yoyo_sync"]["synced_at"]})
 
 
 @app.route("/api/yoyo/pending_deductions", methods=["GET"])
@@ -668,13 +699,25 @@ def admin_page():
     if request.method == "POST":
         sec = request.form.get("section")
         if sec == "create_user":
-            name = (request.form.get("name") or "").strip()
+            name = (request.form.get("yoyo_user_select") or request.form.get("name") or "").strip()
             if name:
                 yoyo_pts = int(DB["yoyo_sync"]["user_points"].get(name, request.form.get("points") or 0))
                 tok = secrets.token_urlsafe(8)
                 u = sb_insert("users", {"name": name, "token": tok, "points": yoyo_pts, "tickets": 0})
                 persist_state_snapshot()
                 msg = f"{name} さんの専用URLを発行しました: /u/{u.get('token', tok)}"
+            else:
+                msg = "ヨヨに登録された名前を選択してください。"
+
+        elif sec == "delete_user":
+            uid = request.form.get("user_id")
+            if uid:
+                target = next((u for u in sb_get("users") if str(u.get("id")) == str(uid)), None)
+                sb_delete("users", {"id": f"eq.{uid}"})
+                DB["present_box"] = [g for g in DB["present_box"] if str(g.get("user_id")) != str(uid)]
+                DB["inventory"] = [x for x in DB["inventory"] if str(x.get("user_id")) != str(uid)]
+                persist_state_snapshot()
+                msg = f"「{target.get('name', 'ユーザー') if target else uid}」のアカウント・専用URLを削除しました。"
 
         elif sec == "save_pickup":
             k = request.form.get("pickup_key")
@@ -707,6 +750,14 @@ def admin_page():
                 )
                 persist_state_snapshot()
                 msg = f"景品「{name}」を追加しました。"
+
+        elif sec == "delete_item":
+            item_id = request.form.get("item_id")
+            if item_id:
+                target = next((it for it in DB["items"] if str(it.get("id")) == str(item_id)), None)
+                DB["items"] = [it for it in DB["items"] if str(it.get("id")) != str(item_id)]
+                persist_state_snapshot()
+                msg = f"景品「{target.get('name', '景品') if target else item_id}」を削除しました。"
 
         elif sec == "update_weights":
             for it in DB["items"]:
@@ -758,6 +809,19 @@ def admin_page():
             msg = "通知先Gmailを保存しました。"
 
     users = sb_get("users")
+    yoyo_names = list(
+        dict.fromkeys(
+            list(DB["yoyo_sync"].get("known_users") or [])
+            + list((DB["yoyo_sync"].get("user_points") or {}).keys())
+        )
+    )
+    yoyo_opts = "".join(
+        [
+            f"<option value='{name}'>{name} ({int(DB['yoyo_sync'].get('user_points', {}).get(name, 0))}p)</option>"
+            for name in yoyo_names
+        ]
+    )
+
     user_opts = "".join(
         [
             f"<option value='{u.get('id')}'>{u.get('name','')} ({u.get('points',0)}p / {u.get('tickets',0)}枚)</option>"
@@ -766,7 +830,16 @@ def admin_page():
     )
     user_list = "".join(
         [
-            f"<div class='box'><strong>{u.get('name','')}</strong> — <code>/u/{u.get('token','')}</code> ({u.get('points',0)}p / {u.get('tickets',0)}枚)</div>"
+            f"""
+            <div class='box' style='display:flex;justify-content:space-between;align-items:center;gap:8px;'>
+              <div><strong>{u.get('name','')}</strong> — <code>/u/{u.get('token','')}</code> ({u.get('points',0)}p / {u.get('tickets',0)}枚)</div>
+              <form method='post' style='margin:0;'>
+                <input type='hidden' name='section' value='delete_user'>
+                <input type='hidden' name='user_id' value='{u.get('id')}'>
+                <button type='submit' class='btn-danger'>削除</button>
+              </form>
+            </div>
+            """
             for u in users
         ]
     ) or "<div class='box'>未発行</div>"
@@ -791,7 +864,22 @@ def admin_page():
 
     item_rows = "".join(
         [
-            f"<div class='box' style='display:flex;justify-content:space-between;align-items:center;'><span>[{it['pickup_key']}] <strong>{it['name']}</strong> ({it['rarity']} / チケット+{it.get('ticket_grant',0)})</span><input type='number' name='weight_{it['id']}' value='{it['weight']}' style='width:84px;'></div>"
+            f"""
+            <div class='box' style='display:flex;justify-content:space-between;align-items:center;gap:8px;'>
+              <span>[{it['pickup_key']}] <strong>{it['name']}</strong> ({it['rarity']} / チケット+{it.get('ticket_grant',0)})</span>
+              <div style='display:flex;align-items:center;gap:6px;'>
+                <input type='number' name='weight_{it['id']}' value='{it['weight']}' style='width:84px;'>
+                <button type='submit' form='del_item_{it['id']}' class='btn-danger'>削除</button>
+              </div>
+            </div>
+            """
+            for it in DB["items"]
+        ]
+    ) or "<div class='box'>登録済みの景品はありません。</div>"
+
+    delete_item_forms = "".join(
+        [
+            f"<form id='del_item_{it['id']}' method='post' style='display:none;'><input type='hidden' name='section' value='delete_item'><input type='hidden' name='item_id' value='{it['id']}'></form>"
             for it in DB["items"]
         ]
     )
@@ -815,8 +903,13 @@ def admin_page():
       <h3>1. 専用URL発行（ログイン不要）</h3>
       <form method="post">
         <input type="hidden" name="section" value="create_user">
-        <label>リスナー名（ヨヨ同期ポイントがあれば自動反映）</label>
-        <input type="text" name="name" placeholder="例: しらす">
+        <label>ヨヨに登録された名前から選択</label>
+        <select name="yoyo_user_select">
+          <option value="">選択してください</option>
+          {yoyo_opts}
+        </select>
+        <label>手入力（ヨヨ未同期時の予備）</label>
+        <input type="text" name="name" placeholder="選択しない場合のみ入力">
         <label>初期ポイント（ヨヨ未同期時のフォールバック）</label>
         <input type="number" name="points" value="1000">
         <button type="submit">専用URLを発行</button>
@@ -853,10 +946,11 @@ def admin_page():
       </form>
       <form method="post" class="box">
         <input type="hidden" name="section" value="update_weights">
-        <strong>排出確率（重み）一括更新</strong>
+        <strong>景品一覧・排出確率（重み）一括更新・削除</strong>
         {item_rows}
         <button type="submit">確率を保存</button>
       </form>
+      {delete_item_forms}
     </div>
 
     <div class="card">
