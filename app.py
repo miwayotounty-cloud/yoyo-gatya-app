@@ -46,7 +46,14 @@ DB = {
     ],
     "inventory": [],
     "ticket_products": [
-        {"id": 1, "title": "直筆サイン入りチェキ風カード", "cost": 3, "description": "ご希望の媒体でご案内します。", "image": ""},
+        {
+            "id": 1,
+            "title": "直筆サイン入りチェキ風カード",
+            "cost": 3,
+            "description": "ご希望の媒体でご案内します。",
+            "image": "",
+            "downloadable_after_redeem": False,
+        },
     ],
     "redemptions": [],
     "present_box": [],
@@ -275,6 +282,8 @@ def load_state_snapshot():
             DB["yoyo_sync"].setdefault("known_users", [])
             DB["settings"].setdefault("admin_gmail", "")
             DB["settings"].setdefault("dup_ticket_rates", dict(DEFAULT_DUP_RATES))
+            for p in DB.get("ticket_products", []):
+                p.setdefault("downloadable_after_redeem", False)
     except Exception:
         pass
 
@@ -310,6 +319,21 @@ def find_user_by_token(token):
         if u.get("token") == token:
             return normalize_user(u)
     return None
+
+
+def has_user_redeemed_product(user_obj, product_obj) -> bool:
+    if not user_obj or not product_obj:
+        return False
+    uid = user_obj.get("id")
+    ptitle = product_obj.get("title")
+    pid = product_obj.get("id")
+    for r in DB.get("redemptions", []):
+        if str(r.get("user_id")) == str(uid):
+            if r.get("product_id") is not None and str(r.get("product_id")) == str(pid):
+                return True
+            if r.get("product_title") == ptitle:
+                return True
+    return False
 
 
 def get_dup_ticket_rates() -> dict:
@@ -516,10 +540,15 @@ CSS = """
     border-radius: 16px; padding: 13px; margin-bottom: 10px;
   }
   label { display: block; font-weight: 700; margin: 10px 0 5px; font-size: 13px; color: #334155; }
-  input, select, textarea {
+  input[type="text"], input[type="number"], input[type="password"], input[type="datetime-local"], select, textarea {
     width: 100%; padding: 12px 13px; border-radius: 14px;
     border: 1.5px solid #cbd5e1; background: #fff; font-size: 15px;
   }
+  .check-row {
+    display: flex; align-items: center; gap: 8px;
+    margin: 12px 0 4px; font-size: 13px; font-weight: 700; color: #334155;
+  }
+  .check-row input[type="checkbox"] { width: 18px; height: 18px; margin: 0; }
   button, .btn {
     background: linear-gradient(135deg, #0284c7, #4f46e5);
     color: #fff; border: none; border-radius: 14px; padding: 12px 16px;
@@ -624,6 +653,9 @@ def get_pickup_weight_totals():
 def serve_media(kind, obj_id):
     src = ""
     filename = f"{kind}_{obj_id}"
+    is_download = request.args.get("download") == "1"
+    product_obj = None
+
     if kind == "pickup" and obj_id in DB["pickups"]:
         p = DB["pickups"][obj_id]
         src = p.get("image") or ""
@@ -634,10 +666,17 @@ def serve_media(kind, obj_id):
             src = it.get("image") or ""
             filename = it.get("name") or filename
     elif kind == "product":
-        pr = next((x for x in DB["ticket_products"] if str(x.get("id")) == str(obj_id)), None)
-        if pr:
-            src = pr.get("image") or ""
-            filename = pr.get("title") or filename
+        product_obj = next((x for x in DB["ticket_products"] if str(x.get("id")) == str(obj_id)), None)
+        if product_obj:
+            src = product_obj.get("image") or ""
+            filename = product_obj.get("title") or filename
+            if is_download:
+                if not product_obj.get("downloadable_after_redeem"):
+                    return Response("Download is disabled for this product.", status=403)
+                u_token = (request.args.get("u") or "").strip()
+                user_obj = find_user_by_token(u_token) if u_token else None
+                if not session.get("is_admin") and not has_user_redeemed_product(user_obj, product_obj):
+                    return Response("Redemption required to download.", status=403)
 
     mime, raw = decode_image_source(src)
     if not raw:
@@ -646,7 +685,7 @@ def serve_media(kind, obj_id):
     ext = mime_to_ext(mime or "image/png")
     safe_name = re.sub(r'[\\/:*?"<>|]+', "_", filename).strip() or f"{kind}_{obj_id}"
     headers = {}
-    if request.args.get("download") == "1":
+    if is_download:
         headers["Content-Disposition"] = f'attachment; filename="{safe_name}.{ext}"'
     return Response(raw, mimetype=mime or "image/png", headers=headers)
 
@@ -819,6 +858,7 @@ def user_home(token):
                             "id": len(DB["redemptions"]) + 1,
                             "user_id": user["id"],
                             "user_name": user["name"],
+                            "product_id": prod["id"],
                             "product_title": prod["title"],
                             "cost": cost,
                             "created_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -828,7 +868,11 @@ def user_home(token):
                     sent = send_gmail_redemption(user, prod)
                     if not sent:
                         msg = "交換は完了しましたが、メール通知の送信に失敗しました（RenderのLogsを確認してください）。"
-                    session[f"redeem_done_{token}"] = prod["title"]
+                    session[f"redeem_done_{token}"] = {
+                        "title": prod["title"],
+                        "product_id": prod["id"],
+                        "downloadable": bool(prod.get("downloadable_after_redeem") and prod.get("image")),
+                    }
 
         elif action == "claim_present":
             tab = "box"
@@ -842,8 +886,16 @@ def user_home(token):
                 persist_state_snapshot()
                 msg = f"プレゼントを受け取りました（+{gift.get('points',0)}p / +{gift.get('tickets',0)}枚）。"
 
-    redeem_title = session.get(f"redeem_done_{token}")
-    if redeem_title:
+    redeem_info = session.get(f"redeem_done_{token}")
+    if redeem_info:
+        redeem_title = redeem_info.get("title", "") if isinstance(redeem_info, dict) else str(redeem_info)
+        dl_btn = ""
+        if isinstance(redeem_info, dict) and redeem_info.get("downloadable"):
+            dl_btn = (
+                f"<div style='margin-bottom:12px;'>"
+                f"<a class='btn-dl' href='/media/product/{redeem_info['product_id']}?download=1&u={token}'>交換済み画像をダウンロード</a>"
+                f"</div>"
+            )
         modal_html = f"""
         <div class="modal-backdrop">
           <div class="modal-card">
@@ -851,6 +903,7 @@ def user_home(token):
             <p style="font-size:14px;color:#334155;line-height:1.7;margin:0 0 16px;">
               HPのお知らせ、またはチャットでご連絡します！少々お待ちください…
             </p>
+            {dl_btn}
             <form method="post" style="margin:0;">
               <input type="hidden" name="action" value="close_redeem_modal">
               <button type="submit" style="width:100%;">閉じる</button>
@@ -894,10 +947,7 @@ def user_home(token):
         for p in DB["ticket_products"]:
             img_block = ""
             if p.get("image"):
-                img_block = (
-                    f"<img class='media-thumb' src='/media/product/{p['id']}' alt='{p['title']}'>"
-                    f"<div style='text-align:right;margin-bottom:6px;'><a class='btn-dl' href='/media/product/{p['id']}?download=1'>画像をダウンロード</a></div>"
-                )
+                img_block = f"<img class='media-thumb' src='/media/product/{p['id']}' alt='{p['title']}'>"
             shop_cards += f"""
             <form method="post" class="box">
               {img_block}
@@ -912,7 +962,26 @@ def user_home(token):
               <button type="submit" style="width:100%;">交換する</button>
             </form>
             """
-        body = f"<div class='card'><h3 style='margin:0 0 12px;'>チケット交換所</h3>{shop_cards or '交換商品はありません。'}</div>" + bottom_nav
+        prod_map = {str(p["id"]): p for p in DB["ticket_products"]}
+        prod_by_title = {p["title"]: p for p in DB["ticket_products"]}
+        my_reds = [r for r in DB["redemptions"] if str(r.get("user_id")) == str(user["id"])]
+        dl_items = []
+        seen_dl = set()
+        for r in reversed(my_reds):
+            p = prod_map.get(str(r.get("product_id"))) or prod_by_title.get(r.get("product_title"))
+            if p and p.get("image") and p.get("downloadable_after_redeem") and p["id"] not in seen_dl:
+                seen_dl.add(p["id"])
+                dl_items.append(
+                    f"<div class='box' style='display:flex;justify-content:space-between;align-items:center;gap:8px;'>"
+                    f"<strong>{p['title']}</strong>"
+                    f"<a class='btn-dl' href='/media/product/{p['id']}?download=1&u={token}'>ダウンロード</a></div>"
+                )
+        dl_section = (
+            f"<div style='margin-top:16px;'><strong style='font-size:13px;'>交換済みダウンロード可能グッズ</strong>{''.join(dl_items)}</div>"
+            if dl_items
+            else ""
+        )
+        body = f"<div class='card'><h3 style='margin:0 0 12px;'>チケット交換所</h3>{shop_cards or '交換商品はありません。'}{dl_section}</div>" + bottom_nav
 
     elif tab == "box":
         my_gifts = [g for g in DB["present_box"] if g["user_id"] == user["id"]]
@@ -1161,6 +1230,7 @@ def admin_page():
             title = (request.form.get("title") or "").strip()
             if title:
                 max_id = max([int(x["id"]) for x in DB["ticket_products"]] or [0]) + 1
+                dl_after = request.form.get("downloadable_after_redeem") == "1"
                 DB["ticket_products"].append(
                     {
                         "id": max_id,
@@ -1168,6 +1238,7 @@ def admin_page():
                         "cost": max(1, int(request.form.get("cost") or 1)),
                         "description": (request.form.get("description") or "").strip(),
                         "image": (request.form.get("image") or "").strip(),
+                        "downloadable_after_redeem": dl_after,
                     }
                 )
                 persist_state_snapshot()
@@ -1310,7 +1381,8 @@ def admin_page():
                 <span class='rate-pill'>🎫 {p['cost']}枚</span>
               </div>
               <div style='font-size:12px;color:#475569;margin-top:4px;'>{p.get('description','')}</div>
-              {f"<img class='media-thumb' style='margin-top:6px;' src='/media/product/{p['id']}' alt='{p['title']}'><div style='text-align:right;margin-bottom:6px;'><a class='btn-dl' href='/media/product/{p['id']}?download=1'>ダウンロード</a></div>" if p.get("image") else ""}
+              <div style='font-size:11px;color:#1e3a8a;margin-top:4px;'>交換後DL: {'許可' if p.get('downloadable_after_redeem') else '不可'}</div>
+              {f"<img class='media-thumb' style='margin-top:6px;' src='/media/product/{p['id']}' alt='{p['title']}'><div style='text-align:right;margin-bottom:6px;'><a class='btn-dl' href='/media/product/{p['id']}?download=1'>管理者DL</a></div>" if p.get("image") else ""}
               <div style='margin-top:8px;'>
                 <button type='submit' form='del_prod_{p['id']}' class='btn-danger' onclick="return confirm('この交換商品を削除しますか？');">削除</button>
               </div>
@@ -1442,6 +1514,10 @@ def admin_page():
         <input id="prod_img_file" type="file" accept="image/*">
         <input id="prod_img_hidden" type="hidden" name="image" value="">
         <img id="prod_img_prev" class="media-thumb" style="display:none;margin-top:8px;" alt="preview">
+        <label class="check-row">
+          <input type="checkbox" name="downloadable_after_redeem" value="1">
+          <span>交換後に画像をダウンロードできるようにする</span>
+        </label>
         <button type="submit" style="width:100%;">商品を登録</button>
       </form>
       <div style="margin-top:10px;"><strong style="font-size:13px;">登録済み交換商品</strong>{product_rows}</div>
