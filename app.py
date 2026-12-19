@@ -1,14 +1,16 @@
+import base64
 import datetime
 import json
 import os
 import random
+import re
 import secrets
 import smtplib
 from email.mime.text import MIMEText
 from functools import wraps
 
 import requests
-from flask import Flask, jsonify, redirect, request, session, url_for
+from flask import Flask, Response, jsonify, redirect, request, session, url_for
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "yoyo-gatya-v2-secret-key")
@@ -213,6 +215,7 @@ def persist_state_snapshot():
         "users": DB["users"],
         "pickups": DB["pickups"],
         "items": DB["items"],
+        "inventory": DB["inventory"],
         "ticket_products": DB["ticket_products"],
         "present_box": DB["present_box"],
         "redemptions": DB["redemptions"],
@@ -258,7 +261,7 @@ def load_state_snapshot():
         ).json()
         if rows and rows[0].get("value"):
             snap = json.loads(rows[0]["value"])
-            for k in ("users", "pickups", "items", "ticket_products", "present_box", "redemptions", "yoyo_sync", "settings"):
+            for k in ("users", "pickups", "items", "inventory", "ticket_products", "present_box", "redemptions", "yoyo_sync", "settings"):
                 if k in snap:
                     DB[k] = snap[k]
             DB["yoyo_sync"].setdefault("known_users", [])
@@ -299,7 +302,41 @@ def find_user_by_token(token):
     return None
 
 
-def send_gmail_redemption(user_obj, product, platform, contact_info):
+def decode_image_source(src: str):
+    """data URI または HTTP(S) URL から (mime, raw_bytes) を返す。"""
+    src = (src or "").strip()
+    if not src:
+        return None, None
+    m = re.match(r"^data:(image/[a-zA-Z0-9.+-]+);base64,(.+)$", src, re.DOTALL)
+    if m:
+        mime = m.group(1).lower()
+        try:
+            raw = base64.b64decode(m.group(2), validate=False)
+            return mime, raw
+        except Exception:
+            return None, None
+    if src.startswith("http://") or src.startswith("https://"):
+        try:
+            r = requests.get(src, timeout=10)
+            if r.status_code < 400:
+                mime = (r.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip().lower()
+                return mime, r.content
+        except Exception:
+            return None, None
+    return None, None
+
+
+def mime_to_ext(mime: str) -> str:
+    return {
+        "image/png": "png",
+        "image/jpeg": "jpg",
+        "image/jpg": "jpg",
+        "image/webp": "webp",
+        "image/gif": "gif",
+    }.get((mime or "").lower(), "png")
+
+
+def send_gmail_redemption(user_obj, product):
     admin_gmail = (DB["settings"].get("admin_gmail") or "").strip()
     recipient = admin_gmail or GMAIL_SENDER
     if not recipient or not GMAIL_SENDER or not GMAIL_APP_PASSWORD:
@@ -309,8 +346,6 @@ def send_gmail_redemption(user_obj, product, platform, contact_info):
         f"ユーザー名: {user_obj.get('name')}\n"
         f"専用URLトークン: {user_obj.get('token')}\n"
         f"交換グッズ: {product.get('title')}（必要チケット: {product.get('cost')}枚）\n"
-        f"希望送付媒体: {platform}\n"
-        f"連絡先・IDメモ: {contact_info or '未入力'}\n"
     )
     try:
         msg = MIMEText(body, "plain", "utf-8")
@@ -338,14 +373,9 @@ CSS = """
 <style>
   :root {
     --bg-top: #0b1736;
-    --bg-mid: #162d66;
-    --bg-bot: #274b9e;
     --surface: rgba(255, 255, 255, 0.96);
     --surface-soft: #f1f5ff;
     --ink: #0f172a;
-    --muted: #64748b;
-    --accent: #38bdf8;
-    --accent-2: #6366f1;
     --border: rgba(148, 163, 184, 0.28);
   }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
@@ -390,9 +420,12 @@ CSS = """
     color: #fff; padding: 16px; margin-bottom: 12px;
   }
   .banner img {
-    width: 100%; max-height: 220px; object-fit: cover;
+    width: 100%; max-height: 240px; object-fit: contain; background: rgba(15, 23, 42, 0.35);
     border-radius: 14px; display: block; margin-top: 10px;
-    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.25);
+  }
+  .media-thumb {
+    width: 100%; max-height: 200px; object-fit: contain; background: #e2e8f0;
+    border-radius: 12px; display: block; margin-bottom: 8px;
   }
   .pickup-tabs {
     display: flex; gap: 8px; overflow-x: auto; padding-bottom: 4px; margin-bottom: 12px;
@@ -437,6 +470,11 @@ CSS = """
     display: inline-flex; align-items: center; justify-content: center; gap: 6px; margin-top: 8px;
   }
   .btn-sm { padding: 7px 11px; font-size: 12px; border-radius: 10px; margin-top: 0; }
+  .btn-dl {
+    background: #0f172a; color: #fff; text-decoration: none;
+    padding: 6px 10px; border-radius: 10px; font-size: 11px; font-weight: 800;
+    display: inline-flex; align-items: center; gap: 4px;
+  }
   .btn-danger {
     background: #ef4444; color: #fff; border: none; border-radius: 10px;
     padding: 7px 11px; font-size: 12px; font-weight: 800; cursor: pointer; margin-top: 0;
@@ -445,6 +483,15 @@ CSS = """
     background: #fffbeb; color: #78350f; border: 1.5px solid #f59e0b;
     border-radius: 18px; padding: 12px 14px; font-size: 13px; font-weight: 700;
     margin-bottom: 12px; box-shadow: 0 8px 20px rgba(0, 0, 0, 0.16);
+  }
+  .modal-backdrop {
+    position: fixed; inset: 0; z-index: 80;
+    background: rgba(2, 6, 23, 0.72); backdrop-filter: blur(6px);
+    display: flex; align-items: center; justify-content: center; padding: 18px;
+  }
+  .modal-card {
+    width: 100%; max-width: 420px; background: #fff; border-radius: 24px;
+    padding: 24px 20px; text-align: center; box-shadow: 0 24px 48px rgba(0, 0, 0, 0.4);
   }
   .bottom-nav {
     position: fixed; left: 0; right: 0; bottom: 0; z-index: 40;
@@ -467,15 +514,20 @@ CSS = """
   }
 </style>
 <script>
-function bindFileToHidden(fileId, hiddenId) {
+function bindFileToHidden(fileId, hiddenId, previewId) {
   const f = document.getElementById(fileId);
   const h = document.getElementById(hiddenId);
+  const p = previewId ? document.getElementById(previewId) : null;
   if (!f || !h) return;
   f.addEventListener("change", () => {
     const file = f.files && f.files[0];
     if (!file) return;
     const r = new FileReader();
-    r.onload = (e) => { h.value = e.target.result || ""; };
+    r.onload = (e) => {
+      const val = e.target.result || "";
+      h.value = val;
+      if (p && val) { p.src = val; p.style.display = "block"; }
+    };
     r.readAsDataURL(file);
   });
 }
@@ -485,21 +537,21 @@ function copyText(txt) {
   }
 }
 document.addEventListener("DOMContentLoaded", () => {
-  ["perm_1", "perm_2", "limited"].forEach(k => bindFileToHidden("img_file_" + k, "img_hidden_" + k));
-  bindFileToHidden("item_img_file", "item_img_hidden");
-  bindFileToHidden("prod_img_file", "prod_img_hidden");
+  ["perm_1", "perm_2", "limited"].forEach(k => bindFileToHidden("img_file_" + k, "img_hidden_" + k, "img_prev_" + k));
+  bindFileToHidden("item_img_file", "item_img_hidden", "item_img_prev");
+  bindFileToHidden("prod_img_file", "prod_img_hidden", "prod_img_prev");
 });
 </script>
 """
 
 
-def page_shell(title, body, msg="", header_html=""):
+def page_shell(title, body, msg="", header_html="", modal_html=""):
     msg_html = f'<div class="toast">{msg}</div>' if msg else ""
     return (
         f"<!doctype html><html lang='ja'><head><meta charset='utf-8'>"
         f"<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'>"
         f"<title>{title}</title>{CSS}</head><body>"
-        f"{header_html}<div class='wrap'>{msg_html}{body}</div></body></html>"
+        f"{header_html}<div class='wrap'>{msg_html}{body}</div>{modal_html}</body></html>"
     )
 
 
@@ -509,6 +561,37 @@ def get_pickup_weight_totals():
         k = it.get("pickup_key", "perm_1")
         totals[k] = totals.get(k, 0.0) + max(0.0, float(it.get("weight") or 0.0))
     return totals
+
+
+@app.route("/media/<kind>/<obj_id>")
+def serve_media(kind, obj_id):
+    src = ""
+    filename = f"{kind}_{obj_id}"
+    if kind == "pickup" and obj_id in DB["pickups"]:
+        p = DB["pickups"][obj_id]
+        src = p.get("image") or ""
+        filename = p.get("title") or filename
+    elif kind == "item":
+        it = next((x for x in DB["items"] if str(x.get("id")) == str(obj_id)), None)
+        if it:
+            src = it.get("image") or ""
+            filename = it.get("name") or filename
+    elif kind == "product":
+        pr = next((x for x in DB["ticket_products"] if str(x.get("id")) == str(obj_id)), None)
+        if pr:
+            src = pr.get("image") or ""
+            filename = pr.get("title") or filename
+
+    mime, raw = decode_image_source(src)
+    if not raw:
+        return Response(status=404)
+
+    ext = mime_to_ext(mime or "image/png")
+    safe_name = re.sub(r'[\\/:*?"<>|]+', "_", filename).strip() or f"{kind}_{obj_id}"
+    headers = {}
+    if request.args.get("download") == "1":
+        headers["Content-Disposition"] = f'attachment; filename="{safe_name}.{ext}"'
+    return Response(raw, mimetype=mime or "image/png", headers=headers)
 
 
 @app.route("/")
@@ -581,10 +664,15 @@ def user_home(token):
     msg = ""
     tab = request.args.get("tab") or request.form.get("tab") or "gacha"
     active_pickup = request.args.get("pickup") or request.form.get("pickup") or "perm_1"
+    modal_html = ""
 
     if request.method == "POST":
         action = request.form.get("action")
-        if action == "spin":
+        if action == "close_redeem_modal":
+            session.pop(f"redeem_done_{token}", None)
+            return redirect(url_for("user_home", token=token, tab="gacha"))
+
+        elif action == "spin":
             p_key = request.form.get("pickup_key", "perm_1")
             p_cfg = DB["pickups"].get(p_key)
             if not p_cfg or not is_pickup_active(p_cfg):
@@ -646,8 +734,6 @@ def user_home(token):
         elif action == "redeem":
             tab = "shop"
             prod_id = int(request.form.get("product_id", "0"))
-            platform = (request.form.get("platform") or "X (DM)").strip()
-            contact_info = (request.form.get("contact_info") or "").strip()
             prod = next((p for p in DB["ticket_products"] if int(p["id"]) == prod_id), None)
             if prod:
                 cost = int(prod.get("cost", 1))
@@ -663,17 +749,12 @@ def user_home(token):
                             "user_name": user["name"],
                             "product_title": prod["title"],
                             "cost": cost,
-                            "platform": platform,
-                            "contact_info": contact_info,
                             "created_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                         }
                     )
                     persist_state_snapshot()
-                    mailed = send_gmail_redemption(user, prod, platform, contact_info)
-                    msg = (
-                        f"「{prod['title']}」を交換しました（送付媒体: {platform}）。"
-                        + ("管理者へGmail通知済み。" if mailed else "（Gmail環境変数未設定のため画面記録のみ）")
-                    )
+                    send_gmail_redemption(user, prod)
+                    session[f"redeem_done_{token}"] = prod["title"]
 
         elif action == "claim_present":
             tab = "box"
@@ -686,6 +767,23 @@ def user_home(token):
                 sb_patch("users", {"token": f"eq.{token}"}, {"points": user["points"], "tickets": user["tickets"]})
                 persist_state_snapshot()
                 msg = f"プレゼントを受け取りました（+{gift.get('points',0)}p / +{gift.get('tickets',0)}枚）。"
+
+    redeem_title = session.get(f"redeem_done_{token}")
+    if redeem_title:
+        modal_html = f"""
+        <div class="modal-backdrop">
+          <div class="modal-card">
+            <div style="font-size:16px;font-weight:900;color:#0f172a;margin-bottom:8px;">「{redeem_title}」の交換を受け付けました</div>
+            <p style="font-size:14px;color:#334155;line-height:1.7;margin:0 0 16px;">
+              HPのお知らせ、またはチャットでご連絡します！少々お待ちください…
+            </p>
+            <form method="post" style="margin:0;">
+              <input type="hidden" name="action" value="close_redeem_modal">
+              <button type="submit" style="width:100%;">閉じる</button>
+            </form>
+          </div>
+        </div>
+        """
 
     unread_gifts = sum(1 for g in DB["present_box"] if g["user_id"] == user["id"] and not g.get("claimed"))
     gift_badge = f"<span class='badge-new'>{unread_gifts}</span>" if unread_gifts else ""
@@ -720,28 +818,24 @@ def user_home(token):
     if tab == "shop":
         shop_cards = ""
         for p in DB["ticket_products"]:
-            img = f"<img src='{p['image']}' style='width:100%;max-height:180px;object-fit:cover;border-radius:12px;margin-bottom:10px;'>" if p.get("image") else ""
+            img_block = ""
+            if p.get("image"):
+                img_block = (
+                    f"<img class='media-thumb' src='/media/product/{p['id']}' alt='{p['title']}'>"
+                    f"<div style='text-align:right;margin-bottom:6px;'><a class='btn-dl' href='/media/product/{p['id']}?download=1'>画像をダウンロード</a></div>"
+                )
             shop_cards += f"""
             <form method="post" class="box">
-              {img}
+              {img_block}
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
                 <strong style="font-size:15px;">{p['title']}</strong>
                 <span class="rate-pill">🎫 {p['cost']}枚</span>
               </div>
-              <div style="font-size:13px;color:#475569;margin-top:4px;">{p.get('description','')}</div>
-              <label>送付先媒体</label>
-              <select name="platform">
-                <option value="X (Twitter) DM">X (Twitter) DM</option>
-                <option value="IRIAM">IRIAM</option>
-                <option value="Discord">Discord</option>
-                <option value="メール">メール</option>
-              </select>
-              <label>連絡先・IDメモ（任意）</label>
-              <input type="text" name="contact_info" placeholder="@username など">
+              <div style="font-size:13px;color:#475569;margin-top:6px;line-height:1.5;">{p.get('description','')}</div>
               <input type="hidden" name="action" value="redeem">
               <input type="hidden" name="tab" value="shop">
               <input type="hidden" name="product_id" value="{p['id']}">
-              <button type="submit" style="width:100%;">この媒体で交換する</button>
+              <button type="submit" style="width:100%;">交換する</button>
             </form>
             """
         body = f"<div class='card'><h3 style='margin:0 0 12px;'>チケット交換所</h3>{shop_cards or '交換商品はありません。'}</div>" + bottom_nav
@@ -770,12 +864,21 @@ def user_home(token):
     elif tab == "inv":
         item_map = {it["id"]: it for it in DB["items"]}
         rows = [x for x in DB["inventory"] if x["user_id"] == user["id"]]
-        inv_html = "".join(
-            [
-                f"<div class='box' style='display:flex;justify-content:space-between;align-items:center;'><strong>{item_map.get(x['item_id'],{}).get('name','景品')}</strong><span class='rate-pill'>× {x['count']}</span></div>"
-                for x in rows
-            ]
-        ) or "<div class='box'>まだ獲得アイテムはありません。</div>"
+        inv_blocks = []
+        for x in rows:
+            it = item_map.get(x["item_id"], {})
+            it_id = it.get("id")
+            img_part = ""
+            if it.get("image") and it_id is not None:
+                img_part = (
+                    f"<img class='media-thumb' src='/media/item/{it_id}' alt='{it.get('name','景品')}'>"
+                    f"<div style='text-align:right;'><a class='btn-dl' href='/media/item/{it_id}?download=1'>ダウンロード</a></div>"
+                )
+            inv_blocks.append(
+                f"<div class='box'><div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;'>"
+                f"<strong>{it.get('name','景品')}</strong><span class='rate-pill'>× {x['count']}</span></div>{img_part}</div>"
+            )
+        inv_html = "".join(inv_blocks) or "<div class='box'>まだ獲得アイテムはありません。</div>"
         body = f"<div class='card'><h3 style='margin:0 0 12px;'>獲得一覧</h3>{inv_html}</div>" + bottom_nav
 
     else:
@@ -789,7 +892,12 @@ def user_home(token):
         if not cur_p:
             body = "<div class='card'>現在開催中のピックアップはありません。</div>" + bottom_nav
         else:
-            img_html = f"<img src='{cur_p['image']}' alt='pickup'>" if cur_p.get("image") else ""
+            img_html = ""
+            if cur_p.get("image"):
+                img_html = (
+                    f"<img src='/media/pickup/{cur_p['key']}' alt='pickup'>"
+                    f"<div style='text-align:right;margin-top:6px;'><a class='btn-dl' href='/media/pickup/{cur_p['key']}?download=1'>画像をダウンロード</a></div>"
+                )
             pool = [it for it in DB["items"] if it.get("pickup_key") == cur_p["key"]]
             total_w = sum(max(0.0, float(it.get("weight") or 0.0)) for it in pool) or 1.0
             pool_html = "".join(
@@ -818,7 +926,7 @@ def user_home(token):
             </div>
             """ + bottom_nav
 
-    return page_shell("ガチャ部屋", body, msg=msg, header_html=header_html)
+    return page_shell("ガチャ部屋", body, msg=msg, header_html=header_html, modal_html=modal_html)
 
 
 @app.route("/admin/login", methods=["GET", "POST"])
@@ -1032,6 +1140,12 @@ def admin_page():
     pickup_forms = ""
     for k in ("perm_1", "perm_2", "limited"):
         p = DB["pickups"][k]
+        prev_img = (
+            f"<img id='img_prev_{k}' class='media-thumb' src='/media/pickup/{k}' alt='{p['title']}'>"
+            f"<div style='text-align:right;margin-bottom:6px;'><a class='btn-dl' href='/media/pickup/{k}?download=1'>ダウンロード</a></div>"
+            if p.get("image")
+            else f"<img id='img_prev_{k}' class='media-thumb' style='display:none;' alt='preview'>"
+        )
         pickup_forms += f"""
         <form method="post" class="box">
           <input type="hidden" name="section" value="save_pickup">
@@ -1043,6 +1157,7 @@ def admin_page():
           <label>ピックアップ画像（ファイル選択）</label>
           <input id="img_file_{k}" type="file" accept="image/*">
           <input id="img_hidden_{k}" type="hidden" name="image" value="">
+          <div style="margin-top:8px;">{prev_img}</div>
           <button type="submit" style="width:100%;">この枠を保存</button>
         </form>
         """
@@ -1053,6 +1168,7 @@ def admin_page():
             f"""
             <div class='box'>
               <div style='font-size:13px;'><strong>[{it['pickup_key']}] {it['name']}</strong> ({it['rarity']} / 🎫+{it.get('ticket_grant',0)} / 実効 {float(it['weight'])/max(0.0001, totals.get(it['pickup_key'], 1.0))*100:.2f}%)</div>
+              {f"<img class='media-thumb' style='margin-top:6px;' src='/media/item/{it['id']}' alt='{it['name']}'><div style='text-align:right;margin-bottom:6px;'><a class='btn-dl' href='/media/item/{it['id']}?download=1'>ダウンロード</a></div>" if it.get("image") else ""}
               <div style='display:flex;align-items:center;gap:8px;margin-top:8px;'>
                 <input type='number' step='0.01' min='0.01' name='weight_{it['id']}' value='{it['weight']}' style='max-width:120px;'>
                 <button type='submit' form='del_item_{it['id']}' class='btn-danger' onclick="return confirm('この景品を削除しますか？');">削除</button>
@@ -1080,7 +1196,7 @@ def admin_page():
 
     red_html = "".join(
         [
-            f"<div class='box' style='font-size:12px;'>{r['created_at']} / <strong>{r['user_name']}</strong> → {r['product_title']}（{r['platform']} / {r['contact_info']}）</div>"
+            f"<div class='box' style='font-size:12px;'>{r['created_at']} / <strong>{r['user_name']}</strong> → {r['product_title']}（🎫 {r.get('cost',0)}枚）</div>"
             for r in reversed(DB["redemptions"][-10:])
         ]
     ) or "<div class='box'>交換履歴はありません。</div>"
@@ -1138,6 +1254,7 @@ def admin_page():
         <label>景品画像（ファイル選択）</label>
         <input id="item_img_file" type="file" accept="image/*">
         <input id="item_img_hidden" type="hidden" name="image" value="">
+        <img id="item_img_prev" class="media-thumb" style="display:none;margin-top:8px;" alt="preview">
         <button type="submit" style="width:100%;">景品を追加</button>
       </form>
       <form method="post" class="box">
@@ -1162,10 +1279,11 @@ def admin_page():
         <strong>商品登録</strong>
         <label>商品名</label><input type="text" name="title">
         <label>必要チケット枚数</label><input type="number" name="cost" value="3">
-        <label>説明</label><input type="text" name="description">
+        <label>詳細説明</label><input type="text" name="description">
         <label>商品画像（ファイル選択）</label>
         <input id="prod_img_file" type="file" accept="image/*">
         <input id="prod_img_hidden" type="hidden" name="image" value="">
+        <img id="prod_img_prev" class="media-thumb" style="display:none;margin-top:8px;" alt="preview">
         <button type="submit" style="width:100%;">商品を登録</button>
       </form>
       <div style="margin-top:10px;"><strong style="font-size:13px;">最近の交換履歴</strong>{red_html}</div>
