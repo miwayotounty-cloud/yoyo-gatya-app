@@ -340,6 +340,10 @@ def send_gmail_redemption(user_obj, product):
     admin_gmail = (DB["settings"].get("admin_gmail") or "").strip()
     recipient = admin_gmail or GMAIL_SENDER
     if not recipient or not GMAIL_SENDER or not GMAIL_APP_PASSWORD:
+        print(
+            f"[Gmail通知スキップ] recipient={bool(recipient)}, "
+            f"sender={bool(GMAIL_SENDER)}, app_pass={bool(GMAIL_APP_PASSWORD)}"
+        )
         return False
     body = (
         f"チケット交換が発生しました。\n\n"
@@ -355,8 +359,10 @@ def send_gmail_redemption(user_obj, product):
         with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=10) as srv:
             srv.login(GMAIL_SENDER, GMAIL_APP_PASSWORD)
             srv.sendmail(GMAIL_SENDER, [recipient], msg.as_string())
+        print(f"[Gmail通知成功] to={recipient} / product={product.get('title')}")
         return True
-    except Exception:
+    except Exception as e:
+        print(f"[Gmail通知エラー] {e}")
         return False
 
 
@@ -753,7 +759,9 @@ def user_home(token):
                         }
                     )
                     persist_state_snapshot()
-                    send_gmail_redemption(user, prod)
+                    sent = send_gmail_redemption(user, prod)
+                    if not sent:
+                        msg = "交換は完了しましたが、メール通知の送信に失敗しました（RenderのLogsを確認してください）。"
                     session[f"redeem_done_{token}"] = prod["title"]
 
         elif action == "claim_present":
