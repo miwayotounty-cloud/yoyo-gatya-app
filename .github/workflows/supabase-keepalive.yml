@@ -1,0 +1,27 @@
+name: Supabase Keepalive & Check
+
+on:
+  schedule:
+    - cron: "0 1 * * 1,4" # 毎週月・木 10:00 JST (UTC 01:00)
+  workflow_dispatch:
+
+jobs:
+  ping-supabase:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping app_settings
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: |
+          set -euo pipefail
+          AUTH_HEADER=()
+          if [[ "${SUPABASE_KEY}" != sb_secret_* && "${SUPABASE_KEY}" != sb_publishable_* ]]; then
+            AUTH_HEADER=(-H "Authorization: Bearer ${SUPABASE_KEY}")
+          fi
+          CODE=$(curl -sS -o /dev/null -w "%{http_code}" \
+            -H "apikey: ${SUPABASE_KEY}" \
+            "${AUTH_HEADER[@]}" \
+            "${SUPABASE_URL}/rest/v1/app_settings?select=key&limit=1")
+          echo "HTTP_STATUS=${CODE}"
+          test "$CODE" -eq 200
