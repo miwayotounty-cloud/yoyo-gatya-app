@@ -82,12 +82,14 @@ def has_supabase():
 
 
 def sb_headers():
-    return {
+    headers = {
         "apikey": SUPABASE_KEY,
-        "Authorization": f"Bearer {SUPABASE_KEY}",
         "Content-Type": "application/json",
         "Prefer": "return=representation",
     }
+    if not SUPABASE_KEY.startswith(("sb_secret_", "sb_publishable_")):
+        headers["Authorization"] = f"Bearer {SUPABASE_KEY}"
+    return headers
 
 
 def normalize_user(u):
@@ -133,8 +135,10 @@ def sb_get(table, params=None):
                 if table == "users":
                     return merge_users(data, local_rows)
                 return data
-    except Exception:
-        pass
+        else:
+            print(f"[sb_getエラー] table={table} status={r.status_code} body={r.text[:200]}")
+    except Exception as e:
+        print(f"[sb_get例外] table={table} err={e}")
     return [normalize_user(u) for u in local_rows] if table == "users" else local_rows
 
 
@@ -166,8 +170,10 @@ def sb_insert(table, payload):
                 rows[-1] = inserted
                 return normalize_user(inserted) if table == "users" else inserted
             LAST_SB_ERROR = f"Supabase {r.status_code}: {r.text[:200]}"
+            print(f"[sb_insertエラー] {LAST_SB_ERROR}")
         except Exception as e:
             LAST_SB_ERROR = f"Supabase接続エラー: {e}"
+            print(f"[sb_insert例外] {LAST_SB_ERROR}")
     return normalize_user(rec) if table == "users" else rec
 
 
@@ -200,8 +206,8 @@ def sb_patch(table, filters, payload):
                         json=fallback,
                         timeout=12,
                     )
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[sb_patch例外] table={table} err={e}")
 
 
 def sb_delete(table, filters):
@@ -224,8 +230,8 @@ def sb_delete(table, filters):
                 params=filters,
                 timeout=12,
             )
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[sb_delete例外] table={table} err={e}")
 
 
 def persist_state_snapshot():
@@ -244,41 +250,54 @@ def persist_state_snapshot():
     }
     serialized = json.dumps(snap, ensure_ascii=False)
     try:
-        existing = requests.get(
+        resp = requests.get(
             f"{SUPABASE_URL}/rest/v1/app_settings",
             headers=sb_headers(),
             params={"key": "eq.yoyo_gatya_v2_state", "limit": "1"},
-            timeout=10,
-        ).json()
+            timeout=12,
+        )
+        if resp.status_code >= 400:
+            print(f"[persist_state_snapshot GETエラー] status={resp.status_code} body={resp.text[:200]}")
+            return
+        existing = resp.json()
         if existing:
-            requests.patch(
+            r = requests.patch(
                 f"{SUPABASE_URL}/rest/v1/app_settings",
                 headers=sb_headers(),
                 params={"key": "eq.yoyo_gatya_v2_state"},
                 json={"value": serialized},
-                timeout=10,
+                timeout=15,
             )
+            if r.status_code >= 400:
+                print(f"[persist_state_snapshot PATCHエラー] status={r.status_code} body={r.text[:200]}")
         else:
-            requests.post(
+            r = requests.post(
                 f"{SUPABASE_URL}/rest/v1/app_settings",
                 headers=sb_headers(),
                 json={"key": "yoyo_gatya_v2_state", "value": serialized},
-                timeout=10,
+                timeout=15,
             )
-    except Exception:
-        pass
+            if r.status_code >= 400:
+                print(f"[persist_state_snapshot POSTエラー] status={r.status_code} body={r.text[:200]}")
+    except Exception as e:
+        print(f"[persist_state_snapshot例外] {e}")
 
 
 def load_state_snapshot():
     if not has_supabase():
+        print("[load_state_snapshot] Supabase未設定")
         return
     try:
-        rows = requests.get(
+        resp = requests.get(
             f"{SUPABASE_URL}/rest/v1/app_settings",
             headers=sb_headers(),
             params={"key": "eq.yoyo_gatya_v2_state", "limit": "1"},
-            timeout=10,
-        ).json()
+            timeout=12,
+        )
+        if resp.status_code >= 400:
+            print(f"[load_state_snapshotエラー] status={resp.status_code} body={resp.text[:200]}")
+            return
+        rows = resp.json()
         if rows and rows[0].get("value"):
             snap = json.loads(rows[0]["value"])
             for k in ("users", "pickups", "items", "inventory", "ticket_products", "present_box", "redemptions", "yoyo_sync", "settings"):
@@ -290,8 +309,11 @@ def load_state_snapshot():
             for p in DB.get("ticket_products", []):
                 p.setdefault("downloadable_after_redeem", False)
                 p.setdefault("after_redeem_message", "")
-    except Exception:
-        pass
+            print(f"[load_state_snapshot成功] users={len(DB.get('users', []))} items={len(DB.get('items', []))} products={len(DB.get('ticket_products', []))}")
+        else:
+            print("[load_state_snapshot] スナップショット行なし")
+    except Exception as e:
+        print(f"[load_state_snapshot例外] {e}")
 
 
 load_state_snapshot()
